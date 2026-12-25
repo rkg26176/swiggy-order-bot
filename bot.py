@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import ast
 import contextvars
 from datetime import datetime, timedelta, timezone
+import hashlib
 import html
 import io
 import json
@@ -15,6 +17,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 import urllib.parse
 from urllib import request as urlrequest
+import zipfile
 
 import qrcode
 from telegram import (
@@ -154,6 +157,277 @@ class ProxyPinScope:
             _proxy_ctx.reset(self._pin_tok)
         if self._pool_tok is not None:
             _proxy_pool_ctx.reset(self._pool_tok)
+
+
+# ─── JSON / SESSION EXTRACTION & PARSING ───
+_QUOTE_OPEN_TO_CLOSE: dict[str, str] = {
+    '"': '"',
+    "'": "'",
+    "`": "`",
+    "“": "”",
+    "‘": "’",
+}
+
+
+def _normalize_relaxed_json_quotes(raw_block: str) -> str:
+    out: list[str] = []
+    n = len(raw_block)
+    i = 0
+    while i < n:
+        ch = raw_block[i]
+        if ch in _QUOTE_OPEN_TO_CLOSE:
+            close_ch = _QUOTE_OPEN_TO_CLOSE[ch]
+            j = i + 1
+            buf: list[str] = []
+            while j < n:
+                c = raw_block[j]
+                if c == "\\" and j + 1 < n:
+                    nxt = raw_block[j + 1]
+                    if nxt == '"':
+                        buf.append('\\"')
+                    elif nxt in ("'", "`"):
+                        buf.append(nxt)
+                    else:
+                        buf.append("\\" + nxt)
+                    j += 2
+                    continue
+                if c == close_ch:
+                    break
+                if c == '"':
+                    buf.append('\\"')
+                else:
+                    buf.append(c)
+                j += 1
+            if j < n and raw_block[j] == close_ch:
+                out.append('"' + "".join(buf) + '"')
+                i = j + 1
+                continue
+        out.append(ch)
+        i += 1
+    normalized = "".join(out)
+    normalized = re.sub(r'([\{\[,]\s*)([a-zA-Z0-9_$-]+)\s*:', r'\1"\2":', normalized)
+    normalized = re.sub(r':\s*(?=[,\}\]])', ': ""', normalized)
+
+    def _quote_unquoted_val(m: re.Match[str]) -> str:
+        prefix = m.group(1)
+        val = m.group(2).strip()
+        if not val:
+            return f'{prefix}""'
+        if val in ("true", "false", "null") or re.fullmatch(
+            r"-?\d+(\.\d+)?([eE][+-]?\d+)?", val
+        ):
+            return f"{prefix}{val}"
+        escaped_val = val.replace("\\", "\\\\").replace('"', '\\"')
+        return f'{prefix}"{escaped_val}"'
+
+    normalized = re.sub(
+        r'(:\s*)([^"\[\{\}\],\s][^,\}\]]*?)(?=\s*[,\}\]])',
+        _quote_unquoted_val,
+        normalized,
+    )
+    normalized = re.sub(r",\s*([\}\]])", r"\1", normalized)
+    return normalized
+
+
+def _parse_structured_object(raw_block: str) -> tuple[bool, Any, bool]:
+    s = (raw_block or "").strip()
+    if len(s) < 2:
+        return False, None, False
+    if not ((s.startswith("{") and s.endswith("}")) or (s.startswith("[") and s.endswith("]"))):
+        return False, None, False
+
+    try:
+        parsed = json.loads(s)
+        if isinstance(parsed, (dict, list)):
+            return True, parsed, True
+    except (ValueError, TypeError):
+        pass
+
+    try:
+        parsed_ast = ast.literal_eval(s)
+        if isinstance(parsed_ast, (dict, list)):
+            return True, parsed_ast, False
+    except (ValueError, SyntaxError, TypeError):
+        pass
+
+    try:
+        norm_s = _normalize_relaxed_json_quotes(s)
+        parsed_norm = json.loads(norm_s)
+        if isinstance(parsed_norm, (dict, list)):
+            return True, parsed_norm, False
+    except (ValueError, TypeError):
+        pass
+
+    if s.startswith("{") and s.endswith("}") and ":" in s:
+        return True, s, False
+
+    return False, None, False
+
+
+def _format_structured_block(raw_block: str, parsed_obj: Any, is_strict_json: bool) -> str:
+    s = raw_block.strip()
+    if "\n" in s:
+        return s
+    if is_strict_json:
+        return json.dumps(parsed_obj, ensure_ascii=False, separators=(",", ":"))
+    return s
+
+
+def _extract_balanced_json_blocks(text: str) -> tuple[list[str], str]:
+    extracted: list[str] = []
+    remaining_chars: list[str] = []
+    n = len(text)
+    i = 0
+
+    while i < n:
+        ch = text[i]
+        if ch in ("{", "["):
+            open_ch = ch
+            close_ch = "}" if ch == "{" else "]"
+            depth = 0
+            expected_close_quote: str | None = None
+            escape = False
+            j = i
+            found_end = -1
+
+            while j < n:
+                c = text[j]
+                if escape:
+                    escape = False
+                elif c == "\\":
+                    if expected_close_quote is not None:
+                        escape = True
+                elif expected_close_quote is not None:
+                    if c == expected_close_quote:
+                        expected_close_quote = None
+                else:
+                    if c in _QUOTE_OPEN_TO_CLOSE:
+                        expected_close_quote = _QUOTE_OPEN_TO_CLOSE[c]
+                    elif c == open_ch:
+                        depth += 1
+                    elif c == close_ch:
+                        depth -= 1
+                        if depth == 0:
+                            found_end = j
+                            break
+                j += 1
+
+            if found_end != -1:
+                candidate = text[i : found_end + 1].strip()
+                ok, parsed, is_strict_json = _parse_structured_object(candidate)
+                if ok:
+                    if isinstance(parsed, list) and i == 0 and found_end == n - 1:
+                        for elem in parsed:
+                            if isinstance(elem, (dict, list)):
+                                extracted.append(
+                                    json.dumps(elem, ensure_ascii=False, separators=(",", ":"))
+                                )
+                            else:
+                                s_el = str(elem).strip()
+                                if s_el:
+                                    extracted.append(s_el)
+                    else:
+                        extracted.append(
+                            _format_structured_block(candidate, parsed, is_strict_json)
+                        )
+                    i = found_end + 1
+                    continue
+
+        remaining_chars.append(ch)
+        i += 1
+
+    return extracted, "".join(remaining_chars)
+
+
+def parse_coupons_or_links(raw_text: str) -> list[str]:
+    if not raw_text:
+        return []
+    cleaned_items: list[str] = []
+    seen: set[str] = set()
+    stripped_all = raw_text.strip().lstrip("\ufeff")
+
+    json_blocks, leftover_text = _extract_balanced_json_blocks(stripped_all)
+    for jb in json_blocks:
+        if jb and jb not in seen:
+            seen.add(jb)
+            cleaned_items.append(jb)
+
+    for raw_line in leftover_text.splitlines():
+        line = raw_line.strip()
+        if not line or line in (",", ";"):
+            continue
+        ok, parsed, is_strict_json = _parse_structured_object(line)
+        if ok:
+            norm_j = _format_structured_block(line, parsed, is_strict_json)
+            if norm_j not in seen:
+                seen.add(norm_j)
+                cleaned_items.append(norm_j)
+            continue
+        if (line.startswith("{") and line.endswith("}")) or (line.startswith("[") and line.endswith("]")):
+            if line not in seen:
+                seen.add(line)
+                cleaned_items.append(line)
+            continue
+        parts = [line]
+        for item in parts:
+            item = re.sub(r"^(?:\d+[\.\)\-:]\s*|[\-\*•]\s*)", "", item).strip()
+            if item and item not in seen:
+                seen.add(item)
+                cleaned_items.append(item)
+
+    return cleaned_items
+
+
+def code_to_firebase_key(code: str) -> str:
+    stripped = (code or "").strip()
+    ok, parsed, _ = _parse_structured_object(stripped)
+    if ok and isinstance(parsed, (dict, list)):
+        try:
+            stripped = json.dumps(parsed, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        except (ValueError, TypeError):
+            stripped = repr(parsed)
+    return hashlib.sha256(stripped.encode("utf-8")).hexdigest()[:32]
+
+
+def _extract_text_blobs_from_bytes(filename: str, data: bytes) -> list[str]:
+    name = (filename or "").lower()
+    if name.endswith(".zip"):
+        blobs: list[str] = []
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                inner = zf.read(info.filename)
+                blobs.extend(_extract_text_blobs_from_bytes(info.filename, inner))
+        return blobs
+    for enc in ("utf-8", "utf-8-sig", "latin-1"):
+        try:
+            return [data.decode(enc)]
+        except UnicodeDecodeError:
+            continue
+    return [data.decode("utf-8", errors="ignore")]
+
+
+def extract_json_sessions_from_upload(filename: str, data: bytes) -> list[dict[str, Any]]:
+    sessions: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    for blob in _extract_text_blobs_from_bytes(filename, data):
+        for item in parse_coupons_or_links(blob):
+            ok, parsed, _ = _parse_structured_object(item)
+            if not ok:
+                continue
+            entries = parsed if isinstance(parsed, list) else [parsed]
+            for entry in entries:
+                if isinstance(entry, dict):
+                    mobile = re.sub(r"\D", "", str(entry.get("mobile") or entry.get("phone") or ""))[-10:]
+                    payload = dict(entry)
+                    if mobile:
+                        payload["mobile"] = mobile
+                    key = mobile or code_to_firebase_key(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        sessions.append(payload)
+    return sessions
 
 
 # ─── STORAGE LAYER (RTDB IF CONFIGURED + FIRESTORE REST FALLBACK) ───
@@ -334,7 +608,7 @@ def list_all_user_ids() -> list[str]:
     return sorted(ids)
 
 
-# ─── WALLET, QR & COUPON HELPERS ───
+# ─── WALLET, QR, ACCESS KEY & COUPON HELPERS ───
 def get_active_upi_id() -> str:
     val = fb_ref("config/upi_id").get()
     return val.strip() if isinstance(val, str) and val.strip() else "merchant@upi"
@@ -352,6 +626,20 @@ def set_order_fee(fee: float) -> float:
     clean = round(float(fee), 2)
     fb_ref("config/order_fee").set(clean)
     return clean
+
+
+def get_or_create_user_access_key(user_id: int) -> str:
+    ref = fb_ref(f"bot_users/{user_id}")
+    doc = ref.get() or {}
+    existing = str(doc.get("access_key") or "").strip().upper()
+    if re.fullmatch(r"GBX-SWG-[A-Z0-9]{4}-[A-Z0-9]{3}", existing):
+        return existing
+    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    part1 = "".join(secrets.choice(alphabet) for _ in range(4))
+    part2 = "".join(secrets.choice(alphabet) for _ in range(3))
+    key = f"GBX-SWG-{part1}-{part2}"
+    ref.update({"access_key": key})
+    return key
 
 
 def generate_upi_qr(amount: float, order_note: str = "OrderPayment", upi_id: str | None = None) -> tuple[io.BytesIO, str]:
@@ -442,14 +730,17 @@ def get_user_stats(user_id: int) -> dict[str, Any]:
     wallet_bal = round(float(u.get("wallet_balance", 0.0)), 2)
     ref_earn = round(float(u.get("referral_earnings", 0.0)), 2)
     total_bal = round(wallet_bal + ref_earn, 2)
+    raw_sessions = b.get("sessions_json") or u.get("sessions_json") or "[]"
+    sessions = extract_json_sessions_from_upload("sessions.json", str(raw_sessions).encode("utf-8"))
     return {
         "status": "Active" if b.get("verified", True) else "Pending",
-        "accounts_count": int(u.get("accounts_count", b.get("accounts_count", 0))),
+        "accounts_count": len(sessions) or int(u.get("accounts_count", b.get("accounts_count", 0))),
         "orders_count": int(u.get("orders_count", b.get("orders_count", 0))),
         "wallet_balance": wallet_bal,
         "referral_earnings": ref_earn,
         "total_balance": total_bal,
         "order_fee": get_order_fee(),
+        "sessions": sessions,
     }
 
 
@@ -481,30 +772,6 @@ def create_payment_session(
     }
     deps_ref.child(txid).set(session_data)
     return session_data, cancelled_txids
-
-
-def is_utr_already_used(utr: str) -> bool:
-    return fb_ref(f"used_utrs/{utr.strip()}").get() is not None
-
-
-def finalize_wallet_deposit(txid: str, user_id: int, utr: str, credited_amount: float) -> dict[str, Any]:
-    now_iso = datetime.now(timezone.utc).isoformat()
-    clean_utr = utr.strip()
-    dref = fb_ref(f"wallet_deposits/{txid}")
-    dep = dref.get()
-    if not isinstance(dep, dict) or dep.get("status") == "verified":
-        return {"ok": False, "reason": "ALREADY_PROCESSED"}
-    if is_utr_already_used(clean_utr):
-        return {"ok": False, "reason": "DUPLICATE_UTR"}
-    uref = fb_ref(f"users/{user_id}")
-    user = uref.get() or {}
-    prev_available = float(user.get("wallet_balance", 0.0))
-    new_available = round(prev_available + float(credited_amount), 2)
-    ref_bal = float(user.get("referral_earnings", 0.0))
-    fb_ref(f"used_utrs/{clean_utr}").set({"txid": txid, "user_id": user_id, "amount": float(credited_amount), "verified_at": now_iso})
-    dref.update({"status": "verified", "utr": clean_utr, "verified_at": now_iso})
-    uref.update({"wallet_balance": new_available})
-    return {"ok": True, "previous_available_balance": prev_available, "new_available_balance": new_available, "referral_balance": ref_bal}
 
 
 def validate_custom_wallet_amount(raw_text: str) -> tuple[bool, float, str]:
@@ -644,6 +911,19 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(format_welcome_message(user.id), reply_markup=build_main_menu_keyboard())
 
 
+async def key_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.effective_chat or update.effective_chat.type != "private" or not update.message:
+        return
+    user = update.effective_user
+    if not user:
+        return
+    access_key = get_or_create_user_access_key(user.id)
+    await update.message.reply_text(
+        f"Here Is Your Access Key\n<code>{html.escape(access_key)}</code>",
+        parse_mode="HTML",
+    )
+
+
 async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.effective_chat or update.effective_chat.type != "private" or not update.message:
         return
@@ -698,7 +978,6 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await query.message.reply_text(f"✏️ Enter custom amount (₹{MIN_WALLET_TOPUP:g} - ₹{MAX_WALLET_TOPUP:g}):")
         return
 
-    # Admin-only callbacks
     if user.id != ADMIN_CHAT_ID:
         await query.answer("Admin only.", show_alert=True)
         return
@@ -722,13 +1001,45 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await query.message.reply_text("🎟️ Enter coupon amount (₹):")
 
 
+async def handle_bulk_upload(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.effective_chat or update.effective_chat.type != "private" or not update.message:
+        return
+    if not context.user_data.get("awaiting_bulk_login"):
+        return
+    doc = update.message.document
+    if not doc:
+        await update.message.reply_text("Kripya .js, .json, .txt ya .zip file bhejein.")
+        return
+
+    tg_file = await doc.get_file()
+    raw_bytes = bytes(await tg_file.download_as_bytearray())
+    sessions = extract_json_sessions_from_upload(doc.file_name or "upload.txt", raw_bytes)
+
+    user = update.effective_user
+    existing_stats = get_user_stats(user.id)
+    merged_by_key: dict[str, dict[str, Any]] = {}
+    for s in existing_stats["sessions"] + sessions:
+        mob = re.sub(r"\D", "", str(s.get("mobile") or s.get("phone") or ""))[-10:]
+        k = mob or code_to_firebase_key(json.dumps(s, ensure_ascii=False, sort_keys=True))
+        merged_by_key[k] = s
+
+    merged_list = list(merged_by_key.values())
+    fb_ref(f"bot_users/{user.id}").update({
+        "accounts_count": len(merged_list),
+        "sessions_json": json.dumps(merged_list, ensure_ascii=False),
+    })
+    context.user_data["awaiting_bulk_login"] = False
+    await update.message.reply_text(
+        f"✅ Bulk Login complete! Extracted: {len(sessions)} | Total saved accounts: {len(merged_list)}"
+    )
+
+
 async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.effective_chat or update.effective_chat.type != "private" or not update.message:
         return
     user = update.effective_user
     raw_text = (update.message.text or "").strip()
 
-    # Admin multi-step states
     if user.id == ADMIN_CHAT_ID and context.user_data.get("admin_state"):
         st = context.user_data["admin_state"]
         if st == "broadcast_msg":
@@ -782,7 +1093,6 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             )
             return
 
-    # User awaiting promo coupon claim
     if context.user_data.get("awaiting_promo_coupon"):
         res = redeem_bot_promo_coupon(user.id, raw_text)
         if not res.get("ok"):
@@ -798,7 +1108,6 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         )
         return
 
-    # User awaiting custom wallet amount
     if context.user_data.get("awaiting_wallet_amount"):
         ok, amount, err = validate_custom_wallet_amount(raw_text)
         if not ok:
@@ -808,7 +1117,6 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await send_upi_qr(update, context, amount)
         return
 
-    # Main reply menu buttons
     if raw_text == "💰 Wallet":
         stats = get_user_stats(user.id)
         await update.message.reply_text(format_wallet_message(stats), reply_markup=build_wallet_keyboard(), parse_mode="HTML")
@@ -819,16 +1127,17 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         context.user_data["awaiting_bulk_login"] = True
         await update.message.reply_text("📥 Send your file (.js, .json, .txt, .zip) to import sessions.")
     elif raw_text == "📤 Bulk Export":
-        users_snap = fb_ref("users").get() or {}
-        export_payload = json.dumps(users_snap, ensure_ascii=False, indent=2)
+        stats = get_user_stats(user.id)
+        export_payload = json.dumps(stats["sessions"], ensure_ascii=False, indent=2)
         bio = io.BytesIO(export_payload.encode("utf-8"))
         bio.name = f"bulk_export_{user.id}.txt"
-        await update.message.reply_document(document=bio, caption="📤 Bulk Export")
+        await update.message.reply_document(document=bio, caption=f"📤 Bulk Export ({len(stats['sessions'])} sessions)")
 
 
 async def post_init(app: Application) -> None:
     await app.bot.set_my_commands([
         BotCommand("start", "Start bot & open menu"),
+        BotCommand("key", "Get Your Access Key"),
         BotCommand("admin", "Admin panel (admin only)"),
     ])
 
@@ -839,8 +1148,10 @@ def main() -> None:
         raise RuntimeError("BOT_TOKEN environment variable set karein.")
     app = Application.builder().token(token).post_init(post_init).build()
     app.add_handler(CommandHandler("start", start_cmd))
+    app.add_handler(CommandHandler("key", key_cmd))
     app.add_handler(CommandHandler("admin", admin_cmd))
     app.add_handler(CallbackQueryHandler(callback_router))
+    app.add_handler(MessageHandler(filters.Document.ALL, handle_bulk_upload))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_router))
     app.run_polling()
 
