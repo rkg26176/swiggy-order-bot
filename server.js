@@ -20,6 +20,109 @@ const CHANNELS = {
   "-1003862251237": { name: "💬 Join Group Chat (GC)", url: "https://t.me/+O_-kEF2f5f1kMjdl" }
 };
 
+const GBX_KEY_RE = /^GBX-SWG-[A-Z0-9]{4}-[A-Z0-9]{3}$/;
+const LEGACY_KEY_RE = /^SWG-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/;
+const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+function generateDeterministicGbxKey(seed) {
+  const digest = crypto.createHash('sha256').update(String(seed || '')).digest();
+  let p1 = '';
+  let p2 = '';
+  for (let i = 0; i < 4; i++) p1 += ALPHABET[digest[i] % ALPHABET.length];
+  for (let i = 4; i < 7; i++) p2 += ALPHABET[digest[i] % ALPHABET.length];
+  return `GBX-SWG-${p1}-${p2}`;
+}
+
+function extractTelegramUserIdFromInitData(initData) {
+  const raw = String(initData || '').trim();
+  if (!raw) return '';
+  try {
+    const params = new URLSearchParams(raw);
+    const userJson = params.get('user');
+    if (userJson) {
+      const parsed = JSON.parse(userJson);
+      if (parsed && parsed.id != null) return String(parsed.id);
+    }
+  } catch {}
+  const m = raw.match(/"id"\s*:\s*(\d+)/);
+  return m ? m[1] : '';
+}
+
+function verifyTelegramInitData(initData, botToken) {
+  if (!initData || !botToken) return { valid: false, userId: '' };
+  try {
+    const params = new URLSearchParams(initData);
+    const hash = String(params.get('hash') || '').toLowerCase();
+    if (!hash) return { valid: false, userId: '' };
+    const pairs = [];
+    for (const [k, v] of params.entries()) {
+      if (k === 'hash') continue;
+      pairs.push(`${k}=${v}`);
+    }
+    pairs.sort();
+    const checkString = pairs.join('\n');
+    const secretKey = crypto.createHmac('sha256', 'WebAppData').update(botToken).digest();
+    const computed = crypto.createHmac('sha256', secretKey).update(checkString).digest('hex');
+    const ok = computed.length === hash.length &&
+      crypto.timingSafeEqual(Buffer.from(computed, 'utf8'), Buffer.from(hash, 'utf8'));
+    return { valid: ok, userId: extractTelegramUserIdFromInitData(initData) };
+  } catch {
+    return { valid: false, userId: '' };
+  }
+}
+
+async function getOrCreateTelegramAccessKey(telegramUserId, username = '') {
+  const uid = String(telegramUserId || '').trim();
+  if (!uid) return '';
+  const botRef = db.collection('bot_users').doc(uid);
+  const snap = await botRef.get().catch(() => null);
+  const existing = snap && snap.exists ? String(snap.data().access_key || '').trim().toUpperCase() : '';
+  const key = GBX_KEY_RE.test(existing) ? existing : generateDeterministicGbxKey(`tg_user:${uid}`);
+  await Promise.all([
+    botRef.set({
+      user_id: Number(uid) || uid,
+      telegramUserId: uid,
+      username: username || (snap && snap.exists ? snap.data().username || '' : ''),
+      access_key: key,
+      verified: true,
+      admin_chat_id: ADMIN_CHAT_ID,
+      updatedAt: admin.firestore.FieldValue.serverTimestamp()
+    }, { merge: true }).catch(() => {}),
+    db.collection('access_keys').doc(key).set({
+      key,
+      telegramUserId: uid,
+      ownerKey: `tg_${uid}`,
+      active: true,
+      updatedAt: admin.firestore.FieldValue.serverTimestamp()
+    }, { merge: true }).catch(() => {}),
+    db.collection('users').doc(key).set({
+      accessKey: key,
+      telegramUserId: uid,
+      ownerKey: `tg_${uid}`,
+      channels: CHANNELS,
+      adminChatId: ADMIN_CHAT_ID,
+      updatedAt: admin.firestore.FieldValue.serverTimestamp()
+    }, { merge: true }).catch(() => {})
+  ]);
+  return key;
+}
+
+async function resolveOwnerKey(req) {
+  const rawKey = String(req.headers['x-user-key'] || '').trim().toUpperCase();
+  if (!rawKey) return 'default_guest';
+  if (GBX_KEY_RE.test(rawKey) || LEGACY_KEY_RE.test(rawKey)) {
+    const keySnap = await db.collection('access_keys').doc(rawKey).get().catch(() => null);
+    if (keySnap && keySnap.exists && keySnap.data().telegramUserId) {
+      return `tg_${String(keySnap.data().telegramUserId)}`;
+    }
+    const userSnap = await db.collection('users').doc(rawKey).get().catch(() => null);
+    if (userSnap && userSnap.exists && userSnap.data().telegramUserId) {
+      return `tg_${String(userSnap.data().telegramUserId)}`;
+    }
+  }
+  return rawKey;
+}
+
 // ─── STATIC / MINI WEB SERVING ───
 app.use('/assets', express.static(path.join(__dirname, 'assets')));
 app.get('/', (req, res) => {
@@ -33,10 +136,6 @@ app.get('/index.html', (req, res) => {
   res.status(404).send('index.html not found');
 });
 
-function getKey(req) {
-  return String(req.headers['x-user-key'] || 'default_guest').trim();
-}
-
 // ─── FIRESTORE API ROUTES ───
 app.get('/api/maintenance', async (req, res) => {
   try {
@@ -49,66 +148,108 @@ app.get('/api/maintenance', async (req, res) => {
 });
 
 app.get('/api/me', async (req, res) => {
-  const key = getKey(req);
-  const snap = await db.collection('wallets').doc(key).get();
-  const data = snap.exists ? snap.data() : { balance: 0, fee: 0, min_deposit: 9, is_owner: false };
-  res.json({ success: true, ...data });
+  const ownerKey = await resolveOwnerKey(req);
+  const uid = ownerKey.startsWith('tg_') ? ownerKey.slice(3) : ownerKey;
+  const [walletSnap, feeSnap] = await Promise.all([
+    db.collection('wallets').doc(uid).get().catch(() => null),
+    db.collection('config').doc('order_fee').get().catch(() => null)
+  ]);
+  const baseWallet = walletSnap && walletSnap.exists ? walletSnap.data() : {};
+  const fee = feeSnap && feeSnap.exists ? Number(feeSnap.data().fee ?? 0) : Number(baseWallet.fee ?? 0);
+  res.json({
+    success: true,
+    balance: Number(baseWallet.balance ?? 0),
+    fee,
+    min_deposit: Number(baseWallet.min_deposit ?? 15),
+    is_owner: Number(uid) === ADMIN_CHAT_ID || Boolean(baseWallet.is_owner)
+  });
 });
 
 app.get('/api/auth/validate_key/:key', async (req, res) => {
   const key = String(req.params.key || '').trim().toUpperCase();
-  const snap = await db.collection('access_keys').doc(key).get();
-  if (snap.exists && snap.data().active !== false) {
-    return res.json({ valid: true, access_key: key });
+  if (!GBX_KEY_RE.test(key) && !LEGACY_KEY_RE.test(key)) {
+    return res.json({ valid: false });
   }
-  res.json({ valid: false });
+  const snap = await db.collection('access_keys').doc(key).get().catch(() => null);
+  if (snap && snap.exists) {
+    const data = snap.data();
+    if (data.active === false) return res.json({ valid: false });
+    return res.json({
+      valid: true,
+      access_key: key,
+      telegramUserId: data.telegramUserId || ''
+    });
+  }
+  return res.json({ valid: false });
 });
 
 app.post('/api/auth/validate_webapp', async (req, res) => {
   const initData = String(req.body?.init_data || '');
-  const hash = crypto.createHash('sha256').update(initData || 'tg').digest('hex').slice(0, 12);
-  const accessKey = `SWG-${hash.slice(0, 4).toUpperCase()}-${hash.slice(4, 8).toUpperCase()}-${hash.slice(8, 12).toUpperCase()}`;
+  const verified = BOT_TOKEN ? verifyTelegramInitData(initData, BOT_TOKEN) : { valid: true, userId: extractTelegramUserIdFromInitData(initData) };
+  const uid = verified.userId || extractTelegramUserIdFromInitData(initData);
+  if (uid) {
+    const accessKey = await getOrCreateTelegramAccessKey(uid);
+    return res.json({ valid: true, access_key: accessKey, telegramUserId: uid, verified: verified.valid });
+  }
+  const hash = crypto.createHash('sha256').update(initData || 'tg').digest('hex').toUpperCase();
+  const accessKey = `GBX-SWG-${hash.slice(0, 4)}-${hash.slice(4, 7)}`;
+  await db.collection('access_keys').doc(accessKey).set({
+    key: accessKey,
+    active: true,
+    updatedAt: admin.firestore.FieldValue.serverTimestamp()
+  }, { merge: true }).catch(() => {});
   await db.collection('users').doc(accessKey).set({
     accessKey,
     updatedAt: admin.firestore.FieldValue.serverTimestamp(),
     channels: CHANNELS,
     adminChatId: ADMIN_CHAT_ID
-  }, { merge: true });
-  res.json({ valid: true, access_key: accessKey });
+  }, { merge: true }).catch(() => {});
+  return res.json({ valid: true, access_key: accessKey });
 });
 
 app.post('/api/auth/check_mobile', async (req, res) => {
+  const ownerKey = await resolveOwnerKey(req);
   const mobile = String(req.body?.mobile || '').replace(/\D/g, '').slice(-10);
   if (!mobile) return res.json({ success: false, registered: false });
-  const snap = await db.collection('sessions').where('mobile', '==', mobile).limit(1).get();
+  const snap = await db.collection('sessions')
+    .where('ownerKey', '==', ownerKey)
+    .where('mobile', '==', mobile)
+    .limit(1)
+    .get();
   res.json({ success: true, registered: !snap.empty });
 });
 
 app.get('/api/profile/:mobile', async (req, res) => {
+  const ownerKey = await resolveOwnerKey(req);
   const mobile = String(req.params.mobile || '').replace(/\D/g, '').slice(-10);
-  const snap = await db.collection('sessions').where('mobile', '==', mobile).limit(1).get();
+  const snap = await db.collection('sessions')
+    .where('ownerKey', '==', ownerKey)
+    .where('mobile', '==', mobile)
+    .limit(1)
+    .get();
   if (snap.empty) return res.json({ success: false, expired: true });
   res.json({ success: true, expired: false, profile: snap.docs[0].data() });
 });
 
 app.get('/api/sessions', async (req, res) => {
-  const owner = getKey(req);
-  const snap = await db.collection('sessions').where('ownerKey', '==', owner).get();
+  const ownerKey = await resolveOwnerKey(req);
+  const snap = await db.collection('sessions').where('ownerKey', '==', ownerKey).get();
   const sessions = snap.docs.map(d => d.data());
   res.json({ success: true, sessions });
 });
 
 app.post('/api/auth/import_json', async (req, res) => {
-  const ownerKey = getKey(req);
+  const ownerKey = await resolveOwnerKey(req);
+  const telegramUserId = ownerKey.startsWith('tg_') ? ownerKey.slice(3) : '';
   const mobile = String(req.body?.mobile || req.body?.phone || '').replace(/\D/g, '').slice(-10);
   if (!mobile) return res.json({ success: false, error: 'mobile required' });
-  const record = { ...req.body, mobile, ownerKey, updatedAt: new Date().toISOString() };
+  const record = { ...req.body, mobile, ownerKey, telegramUserId, updatedAt: new Date().toISOString() };
   await db.collection('sessions').doc(`${ownerKey}_${mobile}`).set(record, { merge: true });
   res.json({ success: true, mobile });
 });
 
 app.get('/api/addresses/:mobile', async (req, res) => {
-  const ownerKey = getKey(req);
+  const ownerKey = await resolveOwnerKey(req);
   const mobile = String(req.params.mobile || 'global');
   const snap = await db.collection('addresses').where('ownerKey', '==', ownerKey).get();
   const all = snap.docs.map(d => ({ id: d.id, ...d.data() }));
@@ -118,10 +259,12 @@ app.get('/api/addresses/:mobile', async (req, res) => {
 });
 
 app.post('/api/addresses/add', async (req, res) => {
-  const ownerKey = getKey(req);
+  const ownerKey = await resolveOwnerKey(req);
+  const telegramUserId = ownerKey.startsWith('tg_') ? ownerKey.slice(3) : '';
   const docRef = await db.collection('addresses').add({
     ...req.body,
     ownerKey,
+    telegramUserId,
     is_global: true,
     createdAt: admin.firestore.FieldValue.serverTimestamp()
   });
@@ -129,14 +272,20 @@ app.post('/api/addresses/add', async (req, res) => {
 });
 
 app.delete('/api/addresses/delete', async (req, res) => {
+  const ownerKey = await resolveOwnerKey(req);
   const addressId = String(req.body?.address_id || '').trim();
   if (!addressId) return res.json({ success: false, error: 'address_id required' });
-  await db.collection('addresses').doc(addressId).delete().catch(() => {});
+  const ref = db.collection('addresses').doc(addressId);
+  const snap = await ref.get().catch(() => null);
+  if (snap && snap.exists && snap.data().ownerKey && snap.data().ownerKey !== ownerKey) {
+    return res.status(403).json({ success: false, error: 'forbidden' });
+  }
+  await ref.delete().catch(() => {});
   res.json({ success: true, statusCode: 0 });
 });
 
 app.post('/api/accounts/remove_all', async (req, res) => {
-  const ownerKey = getKey(req);
+  const ownerKey = await resolveOwnerKey(req);
   const snap = await db.collection('sessions').where('ownerKey', '==', ownerKey).get();
   const batch = db.batch();
   snap.docs.forEach(d => batch.delete(d.ref));
@@ -145,21 +294,21 @@ app.post('/api/accounts/remove_all', async (req, res) => {
 });
 
 app.delete('/api/accounts/:mobile', async (req, res) => {
-  const ownerKey = getKey(req);
+  const ownerKey = await resolveOwnerKey(req);
   const mobile = String(req.params.mobile || '').replace(/\D/g, '').slice(-10);
   await db.collection('sessions').doc(`${ownerKey}_${mobile}`).delete().catch(() => {});
   res.json({ success: true });
 });
 
 app.get('/api/cart/state', async (req, res) => {
-  const ownerKey = getKey(req);
+  const ownerKey = await resolveOwnerKey(req);
   const snap = await db.collection('carts').doc(ownerKey).get();
   const data = snap.exists ? snap.data() : {};
   res.json({ success: true, cart: data.cart || null, loc: data.loc || null });
 });
 
 app.put('/api/cart/state', async (req, res) => {
-  const ownerKey = getKey(req);
+  const ownerKey = await resolveOwnerKey(req);
   await db.collection('carts').doc(ownerKey).set({
     cart: req.body?.cart || null,
     loc: req.body?.loc || null,
@@ -169,10 +318,11 @@ app.put('/api/cart/state', async (req, res) => {
 });
 
 app.post('/api/paylog', async (req, res) => {
+  const ownerKey = await resolveOwnerKey(req);
   const events = Array.isArray(req.body?.events) ? req.body.events : [];
   if (events.length) {
     await db.collection('paylogs').add({
-      ownerKey: getKey(req),
+      ownerKey,
       events,
       createdAt: admin.firestore.FieldValue.serverTimestamp()
     });
@@ -181,7 +331,7 @@ app.post('/api/paylog', async (req, res) => {
 });
 
 app.get('/api/orders/:mobile', async (req, res) => {
-  const ownerKey = getKey(req);
+  const ownerKey = await resolveOwnerKey(req);
   const mobile = String(req.params.mobile || '');
   const snap = await db.collection('orders')
     .where('ownerKey', '==', ownerKey)
@@ -191,13 +341,13 @@ app.get('/api/orders/:mobile', async (req, res) => {
 });
 
 app.get('/api/orders_recent', async (req, res) => {
-  const ownerKey = getKey(req);
+  const ownerKey = await resolveOwnerKey(req);
   const snap = await db.collection('orders').where('ownerKey', '==', ownerKey).limit(50).get();
   res.json({ success: true, orders: snap.docs.map(d => d.data()) });
 });
 
 app.get('/api/offers/claimed', async (req, res) => {
-  const ownerKey = getKey(req);
+  const ownerKey = await resolveOwnerKey(req);
   const offer = String(req.query.offer || '');
   const snap = await db.collection('offer_claims')
     .where('ownerKey', '==', ownerKey)
@@ -207,8 +357,9 @@ app.get('/api/offers/claimed', async (req, res) => {
 });
 
 app.all('/api/*', async (req, res) => {
+  const ownerKey = await resolveOwnerKey(req);
   await db.collection('api_audit').add({
-    ownerKey: getKey(req),
+    ownerKey,
     method: req.method,
     path: req.path,
     createdAt: admin.firestore.FieldValue.serverTimestamp()
@@ -216,7 +367,7 @@ app.all('/api/*', async (req, res) => {
   res.json({ success: true, note: 'Firestore backend active.' });
 });
 
-// ─── TELEGRAM BOT (FORCE-SUB + /START MENU + BULK LOGIN/EXPORT IN SERVER.JS) ───
+// ─── TELEGRAM BOT (FORCE-SUB + /START + /KEY + /ADMIN + BULK LOGIN/EXPORT IN SERVER.JS) ───
 async function tgApi(method, payload) {
   if (!BOT_TOKEN) return null;
   const resp = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/${method}`, {
@@ -259,27 +410,31 @@ function buildMainMenuReplyMarkup() {
 
 async function getUserStats(userId) {
   const uid = String(userId);
-  const [userSnap, walletSnap, sessionsSnap, ordersSnap] = await Promise.all([
+  const ownerKey = `tg_${uid}`;
+  const [userSnap, walletSnap, sessionsSnap, ordersSnap, feeSnap] = await Promise.all([
     db.collection('bot_users').doc(uid).get().catch(() => null),
     db.collection('wallets').doc(uid).get().catch(() => null),
-    db.collection('sessions').where('telegramUserId', '==', uid).get().catch(() => ({ docs: [] })),
-    db.collection('orders').where('telegramUserId', '==', uid).get().catch(() => ({ docs: [] })),
+    db.collection('sessions').where('ownerKey', '==', ownerKey).get().catch(() => ({ docs: [] })),
+    db.collection('orders').where('ownerKey', '==', ownerKey).get().catch(() => ({ docs: [] })),
+    db.collection('config').doc('order_fee').get().catch(() => null),
   ]);
   const u = userSnap?.exists ? userSnap.data() : {};
   const w = walletSnap?.exists ? walletSnap.data() : {};
   const sessions = sessionsSnap.docs.map(d => d.data());
+  const orderFee = feeSnap && feeSnap.exists ? Number(feeSnap.data().fee ?? 0) : Number(w.fee ?? u.order_fee ?? 0);
   return {
     status: u.verified === false ? 'Pending' : 'Active',
     accounts: sessions.length || Number(u.accounts_count || 0),
     orders: ordersSnap.docs?.length || Number(u.orders_count || 0),
     balance: Number(w.balance ?? u.balance ?? 0),
-    orderFee: Number(w.fee ?? u.order_fee ?? 0),
+    orderFee,
+    accessKey: u.access_key || generateDeterministicGbxKey(`tg_user:${uid}`),
     sessions
   };
 }
 
 function extractJsonObjectsFromText(text) {
-  const raw = String(text || '').replace(/^﻿/, '');
+  const raw = String(text || '').replace(/^\uFEFF/, '');
   const found = [];
   const n = raw.length;
   let i = 0;
@@ -355,13 +510,7 @@ async function handleTelegramUpdate(update) {
         });
         return;
       }
-      await db.collection('bot_users').doc(String(user.id)).set({
-        user_id: user.id,
-        username: user.username || '',
-        verified: true,
-        admin_chat_id: ADMIN_CHAT_ID,
-        updatedAt: admin.firestore.FieldValue.serverTimestamp()
-      }, { merge: true });
+      await getOrCreateTelegramAccessKey(user.id, user.username || '');
       await tgApi('answerCallbackQuery', { callback_query_id: q.id, text: 'Verified!' });
       await sendStartWelcome(chatId, user);
     }
@@ -386,14 +535,18 @@ async function handleTelegramUpdate(update) {
       });
       return;
     }
-    await db.collection('bot_users').doc(String(user.id)).set({
-      user_id: user.id,
-      username: user.username || '',
-      verified: true,
-      admin_chat_id: ADMIN_CHAT_ID,
-      updatedAt: admin.firestore.FieldValue.serverTimestamp()
-    }, { merge: true });
+    await getOrCreateTelegramAccessKey(user.id, user.username || '');
     await sendStartWelcome(chatId, user);
+    return;
+  }
+
+  if (text === '/key') {
+    const key = await getOrCreateTelegramAccessKey(user.id, user.username || '');
+    await tgApi('sendMessage', {
+      chat_id: chatId,
+      text: `Here Is Your Access Key\n<code>${key}</code>`,
+      parse_mode: 'HTML'
+    });
     return;
   }
 
@@ -434,7 +587,6 @@ async function handleTelegramUpdate(update) {
 
   if (text === '📤 Bulk Export') {
     const stats = await getUserStats(user.id);
-    const content = Buffer.from(JSON.stringify(stats.sessions, null, 2), 'utf-8').toString('base64');
     const form = new FormData();
     form.append('chat_id', String(chatId));
     form.append('caption', `📤 Bulk Export (${stats.sessions.length} sessions)`);
@@ -454,6 +606,7 @@ async function handleTelegramUpdate(update) {
     const rawResp = await fetch(`https://api.telegram.org/file/bot${BOT_TOKEN}/${filePath}`);
     const rawText = await rawResp.text();
     const sessions = extractJsonObjectsFromText(rawText);
+    const accessKey = await getOrCreateTelegramAccessKey(user.id, user.username || '');
     const ownerKey = `tg_${user.id}`;
     const batch = db.batch();
     let count = 0;
@@ -465,10 +618,14 @@ async function handleTelegramUpdate(update) {
         mobile: mobile || s.mobile || '',
         ownerKey,
         telegramUserId: String(user.id),
+        accessKey,
         updatedAt: new Date().toISOString()
       }, { merge: true });
     }
-    batch.set(db.collection('bot_users').doc(String(user.id)), { awaiting_bulk_login: false }, { merge: true });
+    batch.set(db.collection('bot_users').doc(String(user.id)), {
+      awaiting_bulk_login: false,
+      accounts_count: sessions.length
+    }, { merge: true });
     await batch.commit();
     await tgApi('sendMessage', { chat_id: chatId, text: `✅ Bulk Login complete! Saved ${sessions.length} sessions.` });
   }
@@ -482,6 +639,13 @@ app.post('/telegram/webhook', async (req, res) => {
 let pollingOffset = 0;
 async function startBotPolling() {
   if (!BOT_TOKEN) return;
+  await tgApi('setMyCommands', {
+    commands: [
+      { command: 'start', description: 'Start bot & open menu' },
+      { command: 'key', description: 'Get Your Access Key' },
+      { command: 'admin', description: 'Admin panel (admin only)' }
+    ]
+  }).catch(() => {});
   while (true) {
     try {
       const res = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/getUpdates?timeout=25&offset=${pollingOffset}`);
