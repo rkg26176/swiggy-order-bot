@@ -6,6 +6,7 @@ import contextvars
 from datetime import datetime, timedelta, timezone
 import hashlib
 import html
+import inspect
 import io
 import json
 import logging
@@ -47,7 +48,7 @@ ADMIN_CHAT_ID = 8053042225
 BUY_ACCOUNT_BOT = "@gbx_cpn_bot"
 SUPPORT_BOT_URL = "https://t.me/gbx_support_bot"
 MERCHANT_NAME = "Merchant"
-MINI_WEB_URL = os.environ.get("MINI_WEB_URL", "https://example.com/swiggy_web/").strip()
+MINI_WEB_URL = os.environ.get("MINI_WEB_URL", "").strip()
 FIREBASE_PROJECT_ID = os.environ.get("FIREBASE_PROJECT_ID", "gbxswiggyorderbot").strip()
 FIREBASE_DB_URL = os.environ.get("FIREBASE_DB_URL", "").strip().rstrip("/")
 
@@ -64,6 +65,31 @@ CHANNELS: Dict[str, Dict[str, str]] = {
     "-1003197501531": {"name": "📢 GBX ZONE", "url": "https://t.me/+f2mWfDs6EUIxYTBl"},
     "-1003862251237": {"name": "💬 Join Group Chat (GC)", "url": "https://t.me/+O_-kEF2f5f1kMjdl"},
 }
+
+# ─── BUTTON STYLE HELPERS ───
+_KB_SUPPORTS_STYLE = "style" in inspect.signature(KeyboardButton.__init__).parameters
+_INLINE_SUPPORTS_STYLE = "style" in inspect.signature(InlineKeyboardButton.__init__).parameters
+
+
+def styled_kb_btn(
+    text: str,
+    style: str | None = None,
+    **kwargs: Any,
+) -> KeyboardButton:
+    if style and _KB_SUPPORTS_STYLE:
+        return KeyboardButton(text=text, style=style, **kwargs)  # type: ignore[call-arg]
+    return KeyboardButton(text=text, **kwargs)
+
+
+def styled_inline_btn(
+    text: str,
+    style: str | None = None,
+    **kwargs: Any,
+) -> InlineKeyboardButton:
+    if style and _INLINE_SUPPORTS_STYLE:
+        return InlineKeyboardButton(text=text, style=style, **kwargs)  # type: ignore[call-arg]
+    return InlineKeyboardButton(text=text, **kwargs)
+
 
 # Optional Firebase Admin SDK init (if service account env is provided)
 _FIREBASE_ADMIN_READY = False
@@ -368,12 +394,10 @@ def parse_coupons_or_links(raw_text: str) -> list[str]:
                 seen.add(line)
                 cleaned_items.append(line)
             continue
-        parts = [line]
-        for item in parts:
-            item = re.sub(r"^(?:\d+[\.\)\-:]\s*|[\-\*•]\s*)", "", item).strip()
-            if item and item not in seen:
-                seen.add(item)
-                cleaned_items.append(item)
+        item = re.sub(r"^(?:\d+[\.\)\-:]\s*|[\-\*•]\s*)", "", line).strip()
+        if item and item not in seen:
+            seen.add(item)
+            cleaned_items.append(item)
 
     return cleaned_items
 
@@ -784,7 +808,7 @@ def validate_custom_wallet_amount(raw_text: str) -> tuple[bool, float, str]:
     return True, amount, ""
 
 
-# ─── FORCE-SUB & KEYBOARDS ───
+# ─── FORCE-SUB & STYLED KEYBOARDS ───
 async def get_unjoined_channels(bot, user_id: int) -> Dict[str, Dict[str, str]]:
     unjoined: Dict[str, Dict[str, str]] = {}
     for chat_id_str, info in CHANNELS.items():
@@ -799,22 +823,21 @@ async def get_unjoined_channels(bot, user_id: int) -> Dict[str, Dict[str, str]]:
 
 
 def build_force_sub_keyboard(unjoined: Dict[str, Dict[str, str]]) -> InlineKeyboardMarkup:
-    rows = [[InlineKeyboardButton(info["name"], url=info["url"])] for info in unjoined.values()]
-    rows.append([InlineKeyboardButton("✅ Joined / Verify", callback_data="verify_subs")])
+    rows = [[styled_inline_btn(info["name"], "primary", url=info["url"])] for info in unjoined.values()]
+    rows.append([styled_inline_btn("✅ Joined / Verify", "success", callback_data="verify_subs")])
     return InlineKeyboardMarkup(rows)
 
 
 def build_main_menu_keyboard() -> ReplyKeyboardMarkup:
-    web_btn = (
-        KeyboardButton("🚀 Open GBX Swiggy Pro", web_app=WebAppInfo(url=MINI_WEB_URL))
-        if MINI_WEB_URL.startswith("https://")
-        else KeyboardButton("🚀 Open GBX Swiggy Pro")
-    )
+    if MINI_WEB_URL.startswith("https://"):
+        web_btn = styled_kb_btn("🚀 Open GBX Swiggy Pro", "primary", web_app=WebAppInfo(url=MINI_WEB_URL))
+    else:
+        web_btn = styled_kb_btn("🚀 Open GBX Swiggy Pro", "primary")
     return ReplyKeyboardMarkup(
         [
             [web_btn],
-            [KeyboardButton("💰 Wallet"), KeyboardButton("🛒 Buy Account")],
-            [KeyboardButton("📥 Bulk Login"), KeyboardButton("📤 Bulk Export")],
+            [styled_kb_btn("💰 Wallet", "success"), styled_kb_btn("🛒 Buy Account", "success")],
+            [styled_kb_btn("📥 Bulk Login", "primary"), styled_kb_btn("📤 Bulk Export", "danger")],
         ],
         resize_keyboard=True,
     )
@@ -823,13 +846,13 @@ def build_main_menu_keyboard() -> ReplyKeyboardMarkup:
 def build_wallet_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
-            [InlineKeyboardButton("🎟️ Claim Coupon", callback_data="wallet_claim_coupon")],
+            [styled_inline_btn("🎟️ Claim Coupon", "primary", callback_data="wallet_claim_coupon")],
             [
-                InlineKeyboardButton("₹15", callback_data="wallet_amt:15"),
-                InlineKeyboardButton("₹50", callback_data="wallet_amt:50"),
+                styled_inline_btn("₹15", "success", callback_data="wallet_amt:15"),
+                styled_inline_btn("₹50", "success", callback_data="wallet_amt:50"),
             ],
-            [InlineKeyboardButton("✏️ Custom Amount", callback_data="wallet_custom")],
-            [InlineKeyboardButton("❌ Cancel", callback_data="back_to_home")],
+            [styled_inline_btn("✏️ Custom Amount", "primary", callback_data="wallet_custom")],
+            [styled_inline_btn("❌ Cancel", "danger", callback_data="back_to_home")],
         ]
     )
 
@@ -837,19 +860,25 @@ def build_wallet_keyboard() -> InlineKeyboardMarkup:
 def build_admin_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
-            [InlineKeyboardButton("📢 Broadcast", callback_data="admin_broadcast")],
-            [InlineKeyboardButton("👥 User List", callback_data="admin_user_list")],
-            [InlineKeyboardButton("💸 Change Order Fee", callback_data="admin_change_fee")],
-            [InlineKeyboardButton("🎟️ Create Coupon for Bot", callback_data="admin_create_coupon")],
+            [styled_inline_btn("📢 Broadcast", "primary", callback_data="admin_broadcast")],
+            [styled_inline_btn("👥 User List", "success", callback_data="admin_user_list")],
+            [styled_inline_btn("💸 Change Order Fee", "primary", callback_data="admin_change_fee")],
+            [styled_inline_btn("🎟️ Create Coupon for Bot", "danger", callback_data="admin_create_coupon")],
         ]
     )
 
 
 def format_welcome_message(user_id: int) -> str:
     st = get_user_stats(user_id)
+    mini_note = (
+        f"Mini Web: {MINI_WEB_URL}"
+        if MINI_WEB_URL.startswith("https://")
+        else "Mini Web: HTTPS URL (MINI_WEB_URL) set karein."
+    )
     return (
         "Welcome to GBX Swiggy Pro Bot\n"
-        "You can use mini web for orders.\n\n"
+        "You can use mini web for orders.\n"
+        f"{mini_note}\n\n"
         f"Status: {st['status']}\n"
         f"Total Accounts: {st['accounts_count']}\n"
         f"Total Orders: {st['orders_count']}\n"
@@ -1121,7 +1150,7 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         stats = get_user_stats(user.id)
         await update.message.reply_text(format_wallet_message(stats), reply_markup=build_wallet_keyboard(), parse_mode="HTML")
     elif raw_text == "🛒 Buy Account":
-        kb = InlineKeyboardMarkup([[InlineKeyboardButton("🛒 Buy Account", url=f"https://t.me/{BUY_ACCOUNT_BOT.lstrip('@')}")]])
+        kb = InlineKeyboardMarkup([[styled_inline_btn("🛒 Buy Account", "success", url=f"https://t.me/{BUY_ACCOUNT_BOT.lstrip('@')}")]])
         await update.message.reply_text(f"Account lene ke liye {BUY_ACCOUNT_BOT} par jayein:", reply_markup=kb)
     elif raw_text == "📥 Bulk Login":
         context.user_data["awaiting_bulk_login"] = True
