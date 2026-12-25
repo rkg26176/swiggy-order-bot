@@ -1,0 +1,849 @@
+from __future__ import annotations
+
+import asyncio
+import contextvars
+from datetime import datetime, timedelta, timezone
+import html
+import io
+import json
+import logging
+import math
+import os
+import re
+import secrets
+import time
+from typing import Any, Dict, List, Optional, Tuple
+import urllib.parse
+from urllib import request as urlrequest
+
+import qrcode
+from telegram import (
+    BotCommand,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+    Update,
+    WebAppInfo,
+)
+from telegram.error import TelegramError
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+# ─── CONFIG (FORCE-SUBSCRIBE, ADMIN, WALLET & MINI WEB) ───
+ADMIN_CHAT_ID = 8053042225
+BUY_ACCOUNT_BOT = "@gbx_cpn_bot"
+SUPPORT_BOT_URL = "https://t.me/gbx_support_bot"
+MERCHANT_NAME = "Merchant"
+MINI_WEB_URL = os.environ.get("MINI_WEB_URL", "https://example.com/swiggy_web/").strip()
+FIREBASE_PROJECT_ID = os.environ.get("FIREBASE_PROJECT_ID", "gbxswiggyorderbot").strip()
+FIREBASE_DB_URL = os.environ.get("FIREBASE_DB_URL", "").strip().rstrip("/")
+
+IST = timezone(timedelta(hours=5, minutes=30))
+MIN_WALLET_TOPUP = 15.0
+MAX_WALLET_TOPUP = 50000.0
+MAX_UTR_ATTEMPTS = 3
+UTR_RECHECK_COOLDOWN_SECONDS = 10
+PAYMENT_SESSION_TTL_SECONDS = 15 * 60
+
+CHANNELS: Dict[str, Dict[str, str]] = {
+    "-1003332858806": {"name": "📢 GBX LOOT", "url": "https://t.me/+6ByfGDRBKgsxMjZl"},
+    "-1003630519339": {"name": "📢 GBX EARN", "url": "https://t.me/+OWrCoeF-JutmNjg1"},
+    "-1003197501531": {"name": "📢 GBX ZONE", "url": "https://t.me/+f2mWfDs6EUIxYTBl"},
+    "-1003862251237": {"name": "💬 Join Group Chat (GC)", "url": "https://t.me/+O_-kEF2f5f1kMjdl"},
+}
+
+# Optional Firebase Admin SDK init (if service account env is provided)
+_FIREBASE_ADMIN_READY = False
+try:
+    import firebase_admin
+    from firebase_admin import credentials, db as firebase_db
+
+    if not firebase_admin._apps and FIREBASE_DB_URL:
+        cred_path = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
+        if cred_path and os.path.exists(cred_path):
+            firebase_admin.initialize_app(credentials.Certificate(cred_path), {"databaseURL": FIREBASE_DB_URL})
+            _FIREBASE_ADMIN_READY = True
+except Exception:
+    _FIREBASE_ADMIN_READY = False
+
+
+# ─── PROXY PINNING (PRESERVED) ───
+_proxy_i: int = 0
+_proxy_ctx: contextvars.ContextVar[str] = contextvars.ContextVar("swiggy_proxy", default="")
+_proxy_pool_ctx: contextvars.ContextVar[List[str]] = contextvars.ContextVar("swiggy_proxy_pool", default=[])
+
+
+def _normalize_proxy(line: str) -> Optional[str]:
+    line = (line or "").strip().strip("`").strip('"').strip("'")
+    if not line:
+        return None
+    low = line.lower()
+    for scheme in ("https://", "http://", "socks5://", "socks4://"):
+        if low.startswith(scheme):
+            real = "http" if scheme == "https://" else scheme[:-3]
+            return f"{real}://{line[len(scheme):]}"
+    parts = line.split(":")
+    if len(parts) == 4 and parts[1].isdigit():
+        h, p, u, pw = parts
+        return f"http://{u}:{pw}@{h}:{p}"
+    if "@" in line:
+        return f"http://{line}"
+    if len(parts) == 2 and parts[1].isdigit():
+        return f"http://{line}"
+    return None
+
+
+def _gateway_sticky_proxy(raw_proxy: str, phone: str) -> Optional[str]:
+    norm = _normalize_proxy(raw_proxy)
+    if not norm:
+        return None
+    m = re.match(r"^(https?://)([^:@/]+)(:)([^@]+)@(.+)$", norm)
+    if not m:
+        return norm
+    scheme, user, colon, pw, host = m.groups()
+    host_only, _, port_str = host.partition(":")
+    try:
+        port_int = int(port_str) if port_str else 0
+    except ValueError:
+        port_int = 0
+    if not (10000 <= port_int <= 19999):
+        return norm
+    digits = re.sub(r"\D", "", str(phone)) or "10000"
+    port = 10000 + (int(digits) % 10000)
+    sid = digits[:12] or "1"
+    base_user = user.split(";sessid.")[0]
+    return f"{scheme}{base_user};sessid.{sid}{colon}{pw}@{host_only}:{port}"
+
+
+def pick_phone_proxy(proxy_pool: List[str], phone: str) -> str:
+    pool = [_normalize_proxy(p) for p in (proxy_pool or [])]
+    clean_pool = [p for p in pool if p]
+    if not clean_pool:
+        return ""
+    h = sum(ord(c) for c in str(phone))
+    chosen = clean_pool[h % len(clean_pool)]
+    return _gateway_sticky_proxy(chosen, phone) or chosen
+
+
+class ProxyPinScope:
+    def __init__(self, proxy_pool: List[str], phone: str):
+        self.proxy_pool = list(proxy_pool or [])
+        self.phone = str(phone)
+        self._pool_tok = None
+        self._pin_tok = None
+        self.pinned_proxy: str = ""
+
+    def __enter__(self) -> str:
+        self._pool_tok = _proxy_pool_ctx.set(self.proxy_pool)
+        self.pinned_proxy = pick_phone_proxy(self.proxy_pool, self.phone)
+        self._pin_tok = _proxy_ctx.set(self.pinned_proxy)
+        return self.pinned_proxy
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if self._pin_tok is not None:
+            _proxy_ctx.reset(self._pin_tok)
+        if self._pool_tok is not None:
+            _proxy_pool_ctx.reset(self._pool_tok)
+
+
+# ─── STORAGE LAYER (RTDB IF CONFIGURED + FIRESTORE REST FALLBACK) ───
+_MEM_STORE: dict[str, Any] = {
+    "config": {"upi_id": "merchant@upi", "order_fee": 0.0},
+    "bot_promo_coupons": {},
+    "wallet_deposits": {},
+    "used_utrs": {},
+    "users": {},
+    "bot_users": {},
+}
+
+
+def _rtdb_url(path: str) -> str:
+    clean = path.strip("/")
+    return f"{FIREBASE_DB_URL}/{clean}.json"
+
+
+def _firestore_doc_url(collection: str, doc_id: str) -> str:
+    return f"https://firestore.googleapis.com/v1/projects/{FIREBASE_PROJECT_ID}/databases/(default)/documents/{collection}/{doc_id}"
+
+
+def _firestore_list_url(collection: str) -> str:
+    return f"https://firestore.googleapis.com/v1/projects/{FIREBASE_PROJECT_ID}/databases/(default)/documents/{collection}"
+
+
+def _to_fs_fields(data: dict[str, Any]) -> dict[str, Any]:
+    fields: dict[str, Any] = {}
+    for k, v in data.items():
+        if isinstance(v, bool):
+            fields[k] = {"booleanValue": v}
+        elif isinstance(v, int):
+            fields[k] = {"integerValue": str(v)}
+        elif isinstance(v, float):
+            fields[k] = {"doubleValue": v}
+        elif isinstance(v, dict):
+            fields[k] = {"mapValue": {"fields": _to_fs_fields(v)}}
+        elif isinstance(v, list):
+            fields[k] = {"arrayValue": {"values": [_to_fs_val(x) for x in v]}}
+        else:
+            fields[k] = {"stringValue": "" if v is None else str(v)}
+    return fields
+
+
+def _to_fs_val(v: Any) -> dict[str, Any]:
+    if isinstance(v, bool):
+        return {"booleanValue": v}
+    if isinstance(v, int):
+        return {"integerValue": str(v)}
+    if isinstance(v, float):
+        return {"doubleValue": v}
+    if isinstance(v, dict):
+        return {"mapValue": {"fields": _to_fs_fields(v)}}
+    return {"stringValue": "" if v is None else str(v)}
+
+
+def _from_fs_val(v: dict[str, Any]) -> Any:
+    if "integerValue" in v:
+        return int(v["integerValue"])
+    if "doubleValue" in v:
+        return float(v["doubleValue"])
+    if "booleanValue" in v:
+        return bool(v["booleanValue"])
+    if "stringValue" in v:
+        return v["stringValue"]
+    if "mapValue" in v:
+        return {k: _from_fs_val(val) for k, val in (v["mapValue"].get("fields") or {}).items()}
+    if "arrayValue" in v:
+        return [_from_fs_val(val) for val in (v["arrayValue"].get("values") or [])]
+    return None
+
+
+class StoreNode:
+    def __init__(self, path: str):
+        self.path = path.strip("/")
+
+    def child(self, sub: str) -> "StoreNode":
+        return StoreNode(f"{self.path}/{sub.strip('/')}")
+
+    def get(self) -> Any:
+        if _FIREBASE_ADMIN_READY:
+            try:
+                return firebase_db.reference(self.path).get()
+            except Exception:
+                pass
+        if FIREBASE_DB_URL:
+            try:
+                req = urlrequest.Request(_rtdb_url(self.path), method="GET")
+                with urlrequest.urlopen(req, timeout=6) as resp:
+                    val = json.loads(resp.read().decode("utf-8"))
+                    if val is not None:
+                        return val
+            except Exception:
+                pass
+        parts = self.path.split("/")
+        if len(parts) == 2:
+            col, doc_id = parts
+            try:
+                req = urlrequest.Request(_firestore_doc_url(col, doc_id), method="GET")
+                with urlrequest.urlopen(req, timeout=6) as resp:
+                    raw = json.loads(resp.read().decode("utf-8"))
+                return {k: _from_fs_val(v) for k, v in (raw.get("fields") or {}).items()}
+            except Exception:
+                pass
+        cur: Any = _MEM_STORE
+        for p in parts:
+            if not isinstance(cur, dict) or p not in cur:
+                return None
+            cur = cur[p]
+        return cur
+
+    def set(self, value: Any) -> None:
+        parts = self.path.split("/")
+        cur = _MEM_STORE
+        for p in parts[:-1]:
+            cur = cur.setdefault(p, {})
+        cur[parts[-1]] = value
+        if _FIREBASE_ADMIN_READY:
+            try:
+                firebase_db.reference(self.path).set(value)
+                return
+            except Exception:
+                pass
+        if FIREBASE_DB_URL:
+            try:
+                data = json.dumps(value).encode("utf-8")
+                req = urlrequest.Request(_rtdb_url(self.path), data=data, method="PUT", headers={"Content-Type": "application/json"})
+                urlrequest.urlopen(req, timeout=6)
+                return
+            except Exception:
+                pass
+        if len(parts) == 2 and isinstance(value, dict):
+            col, doc_id = parts
+            try:
+                data = json.dumps({"fields": _to_fs_fields(value)}).encode("utf-8")
+                req = urlrequest.Request(_firestore_doc_url(col, doc_id), data=data, method="PATCH", headers={"Content-Type": "application/json"})
+                urlrequest.urlopen(req, timeout=6)
+            except Exception:
+                pass
+
+    def update(self, updates: dict[str, Any]) -> None:
+        cur_val = self.get()
+        if not isinstance(cur_val, dict):
+            cur_val = {}
+        for k, v in updates.items():
+            if "/" in k:
+                segs = k.split("/")
+                t = cur_val
+                for s in segs[:-1]:
+                    t = t.setdefault(s, {})
+                t[segs[-1]] = v
+            else:
+                cur_val[k] = v
+        self.set(cur_val)
+
+
+def fb_ref(path: str) -> StoreNode:
+    return StoreNode(path)
+
+
+def list_all_user_ids() -> list[str]:
+    ids: set[str] = set()
+    for bucket in ("bot_users", "users"):
+        mem = _MEM_STORE.get(bucket) or {}
+        if isinstance(mem, dict):
+            ids.update(str(k) for k in mem.keys())
+        try:
+            req = urlrequest.Request(_firestore_list_url(bucket), method="GET")
+            with urlrequest.urlopen(req, timeout=6) as resp:
+                raw = json.loads(resp.read().decode("utf-8"))
+            for doc in raw.get("documents") or []:
+                name = str(doc.get("name") or "")
+                doc_id = name.split("/")[-1]
+                if doc_id:
+                    ids.add(doc_id)
+        except Exception:
+            pass
+    return sorted(ids)
+
+
+# ─── WALLET, QR & COUPON HELPERS ───
+def get_active_upi_id() -> str:
+    val = fb_ref("config/upi_id").get()
+    return val.strip() if isinstance(val, str) and val.strip() else "merchant@upi"
+
+
+def get_order_fee() -> float:
+    val = fb_ref("config/order_fee").get()
+    try:
+        return round(float(val), 2)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def set_order_fee(fee: float) -> float:
+    clean = round(float(fee), 2)
+    fb_ref("config/order_fee").set(clean)
+    return clean
+
+
+def generate_upi_qr(amount: float, order_note: str = "OrderPayment", upi_id: str | None = None) -> tuple[io.BytesIO, str]:
+    active_upi = (upi_id or get_active_upi_id()).strip()
+    params = {"pa": active_upi, "pn": MERCHANT_NAME, "am": f"{amount:.2f}", "cu": "INR", "tn": order_note}
+    upi_url = f"upi://pay?{urllib.parse.urlencode(params)}"
+    qr = qrcode.QRCode(version=1, box_size=10, border=4)
+    qr.add_data(upi_url)
+    qr.make(fit=True)
+    img = qr.make_image(fill_color="black", back_color="white")
+    bio = io.BytesIO()
+    bio.name = "qr.png"
+    img.save(bio, "PNG")
+    bio.seek(0)
+    return bio, upi_url
+
+
+def create_bot_promo_coupon(amount: float, max_users: int) -> dict[str, Any]:
+    now_iso = datetime.now(timezone.utc).isoformat()
+    while True:
+        code = f"GBX-{secrets.token_hex(5).upper()}"
+        if fb_ref(f"bot_promo_coupons/{code}").get() is None:
+            break
+    data = {
+        "code": code,
+        "amount": round(float(amount), 2),
+        "max_users": int(max_users),
+        "claimed_count": 0,
+        "claimed_by": {},
+        "is_active": True,
+        "created_at": now_iso,
+    }
+    fb_ref(f"bot_promo_coupons/{code}").set(data)
+    return data
+
+
+def redeem_bot_promo_coupon(user_id: int, raw_code: str) -> dict[str, Any]:
+    clean_code = (raw_code or "").strip().upper()
+    if not clean_code or not re.fullmatch(r"[A-Z0-9_-]{3,40}", clean_code):
+        return {"ok": False, "reason": "Invalid coupon code format. Please check the code and try again."}
+    cref = fb_ref(f"bot_promo_coupons/{clean_code}")
+    coupon = cref.get()
+    if not isinstance(coupon, dict):
+        return {"ok": False, "reason": "Coupon code not found or invalid."}
+    if not coupon.get("is_active", True):
+        return {"ok": False, "reason": "This coupon code is no longer active."}
+    claimed_by = coupon.get("claimed_by")
+    if not isinstance(claimed_by, dict):
+        claimed_by = {}
+    if str(user_id) in claimed_by:
+        return {"ok": False, "reason": "You have already claimed this coupon code."}
+    max_users = int(coupon.get("max_users", 0))
+    claimed_count = int(coupon.get("claimed_count", len(claimed_by)))
+    if claimed_count >= max_users:
+        cref.update({"is_active": False})
+        return {"ok": False, "reason": "This coupon has reached its maximum user claim limit."}
+    amount = round(float(coupon.get("amount", 0.0)), 2)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    new_claimed_count = claimed_count + 1
+    updates: dict[str, Any] = {
+        f"claimed_by/{user_id}": {"user_id": user_id, "amount": amount, "claimed_at": now_iso},
+        "claimed_count": new_claimed_count,
+    }
+    if new_claimed_count >= max_users:
+        updates["is_active"] = False
+    cref.update(updates)
+    uref = fb_ref(f"users/{user_id}")
+    user = uref.get() or {}
+    prev_avail = float(user.get("wallet_balance", 0.0))
+    new_avail = round(prev_avail + amount, 2)
+    ref_bal = float(user.get("referral_earnings", 0.0))
+    uref.update({"wallet_balance": new_avail})
+    return {
+        "ok": True,
+        "code": clean_code,
+        "amount": amount,
+        "previous_available_balance": prev_avail,
+        "new_available_balance": new_avail,
+        "referral_balance": ref_bal,
+        "total_balance": round(new_avail + ref_bal, 2),
+        "remaining_claims": max(0, max_users - new_claimed_count),
+    }
+
+
+def get_user_stats(user_id: int) -> dict[str, Any]:
+    u = fb_ref(f"users/{user_id}").get() or {}
+    b = fb_ref(f"bot_users/{user_id}").get() or {}
+    wallet_bal = round(float(u.get("wallet_balance", 0.0)), 2)
+    ref_earn = round(float(u.get("referral_earnings", 0.0)), 2)
+    total_bal = round(wallet_bal + ref_earn, 2)
+    return {
+        "status": "Active" if b.get("verified", True) else "Pending",
+        "accounts_count": int(u.get("accounts_count", b.get("accounts_count", 0))),
+        "orders_count": int(u.get("orders_count", b.get("orders_count", 0))),
+        "wallet_balance": wallet_bal,
+        "referral_earnings": ref_earn,
+        "total_balance": total_bal,
+        "order_fee": get_order_fee(),
+    }
+
+
+def create_payment_session(
+    user_id: int, amount: float, chat_id: int, purpose: str = "wallet",
+    slot_id: str = "", sub_id: str = "", quantity: int = 1,
+) -> tuple[dict[str, Any], list[str]]:
+    now_ts = int(time.time())
+    expires_ts = now_ts + PAYMENT_SESSION_TTL_SECONDS
+    txid = f"TXN{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}{secrets.token_hex(3).upper()}"
+    order_id = f"ORD{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}{secrets.token_hex(2).upper()}"
+    deps_ref = fb_ref("wallet_deposits")
+    all_deps = deps_ref.get()
+    cancelled_txids: list[str] = []
+    cancel_updates: dict[str, Any] = {}
+    if isinstance(all_deps, dict):
+        for old_id, dep in all_deps.items():
+            if isinstance(dep, dict) and int(dep.get("user_id", 0)) == user_id and dep.get("status") == "pending":
+                cancelled_txids.append(old_id)
+                cancel_updates[f"{old_id}/status"] = "cancelled"
+    if cancel_updates:
+        deps_ref.update(cancel_updates)
+    session_data = {
+        "txid": txid, "order_id": order_id, "user_id": user_id, "chat_id": chat_id,
+        "qr_message_id": None, "admin_approval_message_id": None, "last_recheck_ts": 0,
+        "purpose": purpose, "slot_id": slot_id, "sub_id": sub_id, "quantity": int(quantity),
+        "amount": float(amount), "utr": "", "attempts": 0, "status": "pending",
+        "created_at": now_ts, "expires_at": expires_ts, "verified_at": "",
+    }
+    deps_ref.child(txid).set(session_data)
+    return session_data, cancelled_txids
+
+
+def is_utr_already_used(utr: str) -> bool:
+    return fb_ref(f"used_utrs/{utr.strip()}").get() is not None
+
+
+def finalize_wallet_deposit(txid: str, user_id: int, utr: str, credited_amount: float) -> dict[str, Any]:
+    now_iso = datetime.now(timezone.utc).isoformat()
+    clean_utr = utr.strip()
+    dref = fb_ref(f"wallet_deposits/{txid}")
+    dep = dref.get()
+    if not isinstance(dep, dict) or dep.get("status") == "verified":
+        return {"ok": False, "reason": "ALREADY_PROCESSED"}
+    if is_utr_already_used(clean_utr):
+        return {"ok": False, "reason": "DUPLICATE_UTR"}
+    uref = fb_ref(f"users/{user_id}")
+    user = uref.get() or {}
+    prev_available = float(user.get("wallet_balance", 0.0))
+    new_available = round(prev_available + float(credited_amount), 2)
+    ref_bal = float(user.get("referral_earnings", 0.0))
+    fb_ref(f"used_utrs/{clean_utr}").set({"txid": txid, "user_id": user_id, "amount": float(credited_amount), "verified_at": now_iso})
+    dref.update({"status": "verified", "utr": clean_utr, "verified_at": now_iso})
+    uref.update({"wallet_balance": new_available})
+    return {"ok": True, "previous_available_balance": prev_available, "new_available_balance": new_available, "referral_balance": ref_bal}
+
+
+def validate_custom_wallet_amount(raw_text: str) -> tuple[bool, float, str]:
+    cleaned_amt = raw_text.strip().replace("₹", "").replace(",", "").strip()
+    if not re.fullmatch(r"\d+(\.\d{1,2})?", cleaned_amt):
+        return False, 0.0, "Invalid amount format."
+    amount = round(float(cleaned_amt), 2)
+    if not math.isfinite(amount) or amount < MIN_WALLET_TOPUP or amount > MAX_WALLET_TOPUP:
+        return False, 0.0, f"Amount must be between ₹{MIN_WALLET_TOPUP:g} and ₹{MAX_WALLET_TOPUP:g}."
+    return True, amount, ""
+
+
+# ─── FORCE-SUB & KEYBOARDS ───
+async def get_unjoined_channels(bot, user_id: int) -> Dict[str, Dict[str, str]]:
+    unjoined: Dict[str, Dict[str, str]] = {}
+    for chat_id_str, info in CHANNELS.items():
+        try:
+            member = await bot.get_chat_member(chat_id=int(chat_id_str), user_id=user_id)
+            if member.status in ("left", "kicked"):
+                unjoined[chat_id_str] = info
+        except Exception as e:
+            logger.warning(f"Force-sub check failed for {chat_id_str}: {e}")
+            unjoined[chat_id_str] = info
+    return unjoined
+
+
+def build_force_sub_keyboard(unjoined: Dict[str, Dict[str, str]]) -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton(info["name"], url=info["url"])] for info in unjoined.values()]
+    rows.append([InlineKeyboardButton("✅ Joined / Verify", callback_data="verify_subs")])
+    return InlineKeyboardMarkup(rows)
+
+
+def build_main_menu_keyboard() -> ReplyKeyboardMarkup:
+    web_btn = (
+        KeyboardButton("🚀 Open GBX Swiggy Pro", web_app=WebAppInfo(url=MINI_WEB_URL))
+        if MINI_WEB_URL.startswith("https://")
+        else KeyboardButton("🚀 Open GBX Swiggy Pro")
+    )
+    return ReplyKeyboardMarkup(
+        [
+            [web_btn],
+            [KeyboardButton("💰 Wallet"), KeyboardButton("🛒 Buy Account")],
+            [KeyboardButton("📥 Bulk Login"), KeyboardButton("📤 Bulk Export")],
+        ],
+        resize_keyboard=True,
+    )
+
+
+def build_wallet_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("🎟️ Claim Coupon", callback_data="wallet_claim_coupon")],
+            [
+                InlineKeyboardButton("₹15", callback_data="wallet_amt:15"),
+                InlineKeyboardButton("₹50", callback_data="wallet_amt:50"),
+            ],
+            [InlineKeyboardButton("✏️ Custom Amount", callback_data="wallet_custom")],
+            [InlineKeyboardButton("❌ Cancel", callback_data="back_to_home")],
+        ]
+    )
+
+
+def build_admin_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("📢 Broadcast", callback_data="admin_broadcast")],
+            [InlineKeyboardButton("👥 User List", callback_data="admin_user_list")],
+            [InlineKeyboardButton("💸 Change Order Fee", callback_data="admin_change_fee")],
+            [InlineKeyboardButton("🎟️ Create Coupon for Bot", callback_data="admin_create_coupon")],
+        ]
+    )
+
+
+def format_welcome_message(user_id: int) -> str:
+    st = get_user_stats(user_id)
+    return (
+        "Welcome to GBX Swiggy Pro Bot\n"
+        "You can use mini web for orders.\n\n"
+        f"Status: {st['status']}\n"
+        f"Total Accounts: {st['accounts_count']}\n"
+        f"Total Orders: {st['orders_count']}\n"
+        f"Balance: ₹{st['total_balance']:.2f}\n"
+        f"Order Fee: ₹{st['order_fee']:.2f}"
+    )
+
+
+def format_wallet_message(stats: dict[str, Any]) -> str:
+    return (
+        "💰 <b>My Wallet</b>\n\n"
+        "Manage your funds and top up instantly via UPI QR.\n\n"
+        f"• <b>Available Balance:</b> <b>₹{stats['wallet_balance']:.2f}</b>\n"
+        f"• <b>Referral Balance:</b> <b>₹{stats['referral_earnings']:.2f}</b>\n"
+        f"• <b>Total Balance:</b> <b>₹{stats['total_balance']:.2f}</b>\n\n"
+        f"➕ <b>Add Minimum ₹{MIN_WALLET_TOPUP:g}</b>\n"
+        "Please select a top-up amount below or enter a custom amount:"
+    )
+
+
+async def send_upi_qr(update: Update, context: ContextTypes.DEFAULT_TYPE, amount: float) -> None:
+    user = update.effective_user
+    chat = update.effective_chat
+    if not user or not chat:
+        return
+    session, _ = create_payment_session(user_id=user.id, amount=amount, chat_id=chat.id, purpose="wallet")
+    txid = session["txid"]
+    upi_id = get_active_upi_id()
+    qr_bio, upi_url = generate_upi_qr(amount, order_note=txid, upi_id=upi_id)
+    caption = (
+        f"🧾 <b>Wallet Top-up QR</b>\n"
+        f"• <b>Txn ID:</b> <code>{html.escape(txid)}</code>\n"
+        f"• <b>Amount:</b> <b>₹{amount:.2f}</b>\n"
+        f"• <b>UPI ID:</b> <code>{html.escape(upi_id)}</code>\n"
+        f"• <b>UPI Link:</b> <code>{html.escape(upi_url)}</code>\n\n"
+        "Pay and send your UTR/Ref number to verify."
+    )
+    if update.callback_query and update.callback_query.message:
+        try:
+            await update.callback_query.message.delete()
+        except TelegramError:
+            pass
+    await context.bot.send_photo(chat_id=chat.id, photo=qr_bio, caption=caption, parse_mode="HTML")
+
+
+# ─── COMMANDS & HANDLERS ───
+async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.effective_chat or update.effective_chat.type != "private" or not update.message:
+        return
+    user = update.effective_user
+    unjoined = await get_unjoined_channels(context.bot, user.id)
+    if unjoined:
+        await update.message.reply_text(
+            "Bot use karne ke liye pehle niche diye gaye channels/group join karein:",
+            reply_markup=build_force_sub_keyboard(unjoined),
+        )
+        return
+    fb_ref(f"bot_users/{user.id}").update({"user_id": user.id, "username": user.username or "", "verified": True})
+    await update.message.reply_text(format_welcome_message(user.id), reply_markup=build_main_menu_keyboard())
+
+
+async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.effective_chat or update.effective_chat.type != "private" or not update.message:
+        return
+    user = update.effective_user
+    if not user or user.id != ADMIN_CHAT_ID:
+        return
+    await update.message.reply_text(
+        f"🛡️ <b>Admin Panel</b>\nCurrent Order Fee: <b>₹{get_order_fee():.2f}</b>",
+        reply_markup=build_admin_keyboard(),
+        parse_mode="HTML",
+    )
+
+
+async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not query or not query.data:
+        return
+    user = query.from_user
+    data = query.data
+
+    if data == "verify_subs":
+        unjoined = await get_unjoined_channels(context.bot, user.id)
+        if unjoined:
+            await query.answer("Abhi sabhi channels/group join nahi hue hain.", show_alert=True)
+            return
+        fb_ref(f"bot_users/{user.id}").update({"user_id": user.id, "username": user.username or "", "verified": True})
+        await query.answer("Verified!")
+        await context.bot.send_message(chat_id=query.message.chat.id, text=format_welcome_message(user.id), reply_markup=build_main_menu_keyboard())
+        return
+
+    if data == "back_to_home":
+        context.user_data.clear()
+        await query.answer()
+        await query.edit_message_text(format_welcome_message(user.id))
+        return
+
+    if data == "wallet_claim_coupon":
+        context.user_data["awaiting_promo_coupon"] = True
+        await query.answer()
+        await query.message.reply_text("🎟️ Enter your coupon code (e.g. <code>GBX-XXXXXXXXXX</code>):", parse_mode="HTML")
+        return
+
+    if data.startswith("wallet_amt:"):
+        amt = float(data.split(":", 1)[1])
+        await query.answer()
+        await send_upi_qr(update, context, amt)
+        return
+
+    if data == "wallet_custom":
+        context.user_data["awaiting_wallet_amount"] = True
+        await query.answer()
+        await query.message.reply_text(f"✏️ Enter custom amount (₹{MIN_WALLET_TOPUP:g} - ₹{MAX_WALLET_TOPUP:g}):")
+        return
+
+    # Admin-only callbacks
+    if user.id != ADMIN_CHAT_ID:
+        await query.answer("Admin only.", show_alert=True)
+        return
+
+    if data == "admin_broadcast":
+        context.user_data["admin_state"] = "broadcast_msg"
+        await query.answer()
+        await query.message.reply_text("📢 Send the broadcast message for all users:")
+    elif data == "admin_user_list":
+        uids = list_all_user_ids()
+        await query.answer()
+        preview = "\n".join(f"• <code>{html.escape(u)}</code>" for u in uids[:100]) or "No users found."
+        await query.message.reply_text(f"👥 <b>Total Users:</b> {len(uids)}\n{preview}", parse_mode="HTML")
+    elif data == "admin_change_fee":
+        context.user_data["admin_state"] = "change_fee"
+        await query.answer()
+        await query.message.reply_text("💸 Enter new order fee amount (e.g. 5 or 12.50):")
+    elif data == "admin_create_coupon":
+        context.user_data["admin_state"] = "coupon_amount"
+        await query.answer()
+        await query.message.reply_text("🎟️ Enter coupon amount (₹):")
+
+
+async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.effective_chat or update.effective_chat.type != "private" or not update.message:
+        return
+    user = update.effective_user
+    raw_text = (update.message.text or "").strip()
+
+    # Admin multi-step states
+    if user.id == ADMIN_CHAT_ID and context.user_data.get("admin_state"):
+        st = context.user_data["admin_state"]
+        if st == "broadcast_msg":
+            context.user_data.pop("admin_state", None)
+            uids = list_all_user_ids()
+            sent = 0
+            for uid in uids:
+                try:
+                    await context.bot.send_message(chat_id=int(uid), text=raw_text)
+                    sent += 1
+                    await asyncio.sleep(0.05)
+                except Exception:
+                    pass
+            await update.message.reply_text(f"✅ Broadcast sent to {sent}/{len(uids)} users.")
+            return
+
+        if st == "change_fee":
+            ok, amount, err = validate_custom_wallet_amount(raw_text)
+            if not ok and raw_text not in ("0", "0.0", "0.00"):
+                await update.message.reply_text(f"❌ {err}")
+                return
+            fee = 0.0 if raw_text in ("0", "0.0", "0.00") else amount
+            set_order_fee(fee)
+            context.user_data.pop("admin_state", None)
+            await update.message.reply_text(f"✅ Order fee updated to ₹{fee:.2f}.")
+            return
+
+        if st == "coupon_amount":
+            ok, amount, err = validate_custom_wallet_amount(raw_text)
+            if not ok:
+                await update.message.reply_text(f"❌ {err}")
+                return
+            context.user_data["coupon_draft_amount"] = amount
+            context.user_data["admin_state"] = "coupon_users"
+            await update.message.reply_text("👥 Enter max user count for this coupon:")
+            return
+
+        if st == "coupon_users":
+            if not re.fullmatch(r"\d+", raw_text) or int(raw_text) < 1:
+                await update.message.reply_text("❌ Enter a valid positive integer for user count.")
+                return
+            amount = float(context.user_data.pop("coupon_draft_amount", 0.0))
+            context.user_data.pop("admin_state", None)
+            coupon = create_bot_promo_coupon(amount=amount, max_users=int(raw_text))
+            await update.message.reply_text(
+                "🎉 <b>Coupon Created for Bot</b>\n"
+                f"• <b>Code:</b> <code>{html.escape(coupon['code'])}</code>\n"
+                f"• <b>Amount:</b> ₹{coupon['amount']:.2f}\n"
+                f"• <b>Max Users:</b> {coupon['max_users']}",
+                parse_mode="HTML",
+            )
+            return
+
+    # User awaiting promo coupon claim
+    if context.user_data.get("awaiting_promo_coupon"):
+        res = redeem_bot_promo_coupon(user.id, raw_text)
+        if not res.get("ok"):
+            await update.message.reply_text(f"❌ {html.escape(str(res.get('reason', '')))}", parse_mode="HTML")
+            return
+        context.user_data.pop("awaiting_promo_coupon", None)
+        await update.message.reply_text(
+            "🎉 <b>Coupon Claimed Successfully!</b>\n"
+            f"• <b>Code:</b> <code>{html.escape(res['code'])}</code>\n"
+            f"• <b>Amount Added:</b> ₹{res['amount']:.2f}\n"
+            f"• <b>Total Balance:</b> ₹{res['total_balance']:.2f}",
+            parse_mode="HTML",
+        )
+        return
+
+    # User awaiting custom wallet amount
+    if context.user_data.get("awaiting_wallet_amount"):
+        ok, amount, err = validate_custom_wallet_amount(raw_text)
+        if not ok:
+            await update.message.reply_text(f"❌ {err}")
+            return
+        context.user_data.pop("awaiting_wallet_amount", None)
+        await send_upi_qr(update, context, amount)
+        return
+
+    # Main reply menu buttons
+    if raw_text == "💰 Wallet":
+        stats = get_user_stats(user.id)
+        await update.message.reply_text(format_wallet_message(stats), reply_markup=build_wallet_keyboard(), parse_mode="HTML")
+    elif raw_text == "🛒 Buy Account":
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("🛒 Buy Account", url=f"https://t.me/{BUY_ACCOUNT_BOT.lstrip('@')}")]])
+        await update.message.reply_text(f"Account lene ke liye {BUY_ACCOUNT_BOT} par jayein:", reply_markup=kb)
+    elif raw_text == "📥 Bulk Login":
+        context.user_data["awaiting_bulk_login"] = True
+        await update.message.reply_text("📥 Send your file (.js, .json, .txt, .zip) to import sessions.")
+    elif raw_text == "📤 Bulk Export":
+        users_snap = fb_ref("users").get() or {}
+        export_payload = json.dumps(users_snap, ensure_ascii=False, indent=2)
+        bio = io.BytesIO(export_payload.encode("utf-8"))
+        bio.name = f"bulk_export_{user.id}.txt"
+        await update.message.reply_document(document=bio, caption="📤 Bulk Export")
+
+
+async def post_init(app: Application) -> None:
+    await app.bot.set_my_commands([
+        BotCommand("start", "Start bot & open menu"),
+        BotCommand("admin", "Admin panel (admin only)"),
+    ])
+
+
+def main() -> None:
+    token = os.environ.get("BOT_TOKEN", "").strip()
+    if not token:
+        raise RuntimeError("BOT_TOKEN environment variable set karein.")
+    app = Application.builder().token(token).post_init(post_init).build()
+    app.add_handler(CommandHandler("start", start_cmd))
+    app.add_handler(CommandHandler("admin", admin_cmd))
+    app.add_handler(CallbackQueryHandler(callback_router))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_router))
+    app.run_polling()
+
+
+if __name__ == "__main__":
+    main()
