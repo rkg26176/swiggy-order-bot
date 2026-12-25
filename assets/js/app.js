@@ -434,7 +434,7 @@ function feeRefundNotice(orders) {
 
 // store bot: opens inside Telegram when possible, else a new tab
 function openStoreBot() {
-    const url = 'https://t.me/DecodersXstorebot';
+    const url = 'https://t.me/gbx_cpn_bot';
     const tg = window.Telegram && window.Telegram.WebApp;
     if (tg && tg.initData && tg.openTelegramLink) { tg.openTelegramLink(url); return; }
     window.open(url, '_blank', 'noopener');
