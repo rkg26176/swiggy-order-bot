@@ -48,6 +48,7 @@ ADMIN_CHAT_ID = 8053042225
 BUY_ACCOUNT_BOT = "@gbx_cpn_bot"
 SUPPORT_BOT_URL = "https://t.me/gbx_support_bot"
 MERCHANT_NAME = "Merchant"
+DEFAULT_MINI_WEB_URL = "https://swiggy-order-bot-production.up.railway.app/"
 MINI_WEB_URL = os.environ.get("MINI_WEB_URL", "").strip()
 FIREBASE_PROJECT_ID = os.environ.get("FIREBASE_PROJECT_ID", "gbxswiggyorderbot").strip()
 FIREBASE_DB_URL = os.environ.get("FIREBASE_DB_URL", "").strip().rstrip("/")
@@ -66,26 +67,55 @@ CHANNELS: Dict[str, Dict[str, str]] = {
     "-1003862251237": {"name": "💬 Join Group Chat (GC)", "url": "https://t.me/+O_-kEF2f5f1kMjdl"},
 }
 
+MENU_TEXT_WALLET = "💰 Wallet"
+MENU_TEXT_BUY = "🛒 Buy Account"
+MENU_TEXT_BULK_LOGIN = "📥 Bulk Login"
+MENU_TEXT_BULK_EXPORT = "📤 Bulk Export"
+MENU_TEXT_WEB = "🚀 Open GBX Swiggy Pro"
+ALL_MENU_LABELS = {
+    MENU_TEXT_WALLET,
+    MENU_TEXT_BUY,
+    MENU_TEXT_BULK_LOGIN,
+    MENU_TEXT_BULK_EXPORT,
+    MENU_TEXT_WEB,
+}
+
+
+def get_mini_web_url() -> str:
+    raw = (os.environ.get("MINI_WEB_URL") or MINI_WEB_URL or DEFAULT_MINI_WEB_URL).strip()
+    if not raw:
+        raw = DEFAULT_MINI_WEB_URL
+    if not raw.startswith("https://"):
+        raw = "https://" + raw.lstrip("/")
+    if not raw.endswith("/"):
+        raw += "/"
+    return raw
+
+
+def clear_pending_states(context: ContextTypes.DEFAULT_TYPE, keep_admin: bool = False) -> None:
+    for k in (
+        "awaiting_promo_coupon",
+        "awaiting_wallet_amount",
+        "awaiting_bulk_login",
+        "coupon_draft_amount",
+    ):
+        context.user_data.pop(k, None)
+    if not keep_admin:
+        context.user_data.pop("admin_state", None)
+
+
 # ─── BUTTON STYLE HELPERS ───
 _KB_SUPPORTS_STYLE = "style" in inspect.signature(KeyboardButton.__init__).parameters
 _INLINE_SUPPORTS_STYLE = "style" in inspect.signature(InlineKeyboardButton.__init__).parameters
 
 
-def styled_kb_btn(
-    text: str,
-    style: str | None = None,
-    **kwargs: Any,
-) -> KeyboardButton:
+def styled_kb_btn(text: str, style: str | None = None, **kwargs: Any) -> KeyboardButton:
     if style and _KB_SUPPORTS_STYLE:
         return KeyboardButton(text=text, style=style, **kwargs)  # type: ignore[call-arg]
     return KeyboardButton(text=text, **kwargs)
 
 
-def styled_inline_btn(
-    text: str,
-    style: str | None = None,
-    **kwargs: Any,
-) -> InlineKeyboardButton:
+def styled_inline_btn(text: str, style: str | None = None, **kwargs: Any) -> InlineKeyboardButton:
     if style and _INLINE_SUPPORTS_STYLE:
         return InlineKeyboardButton(text=text, style=style, **kwargs)  # type: ignore[call-arg]
     return InlineKeyboardButton(text=text, **kwargs)
@@ -829,15 +859,13 @@ def build_force_sub_keyboard(unjoined: Dict[str, Dict[str, str]]) -> InlineKeybo
 
 
 def build_main_menu_keyboard() -> ReplyKeyboardMarkup:
-    if MINI_WEB_URL.startswith("https://"):
-        web_btn = styled_kb_btn("🚀 Open GBX Swiggy Pro", "primary", web_app=WebAppInfo(url=MINI_WEB_URL))
-    else:
-        web_btn = styled_kb_btn("🚀 Open GBX Swiggy Pro", "primary")
+    web_url = get_mini_web_url()
+    web_btn = styled_kb_btn(MENU_TEXT_WEB, "primary", web_app=WebAppInfo(url=web_url))
     return ReplyKeyboardMarkup(
         [
             [web_btn],
-            [styled_kb_btn("💰 Wallet", "success"), styled_kb_btn("🛒 Buy Account", "success")],
-            [styled_kb_btn("📥 Bulk Login", "primary"), styled_kb_btn("📤 Bulk Export", "danger")],
+            [styled_kb_btn(MENU_TEXT_WALLET, "success"), styled_kb_btn(MENU_TEXT_BUY, "success")],
+            [styled_kb_btn(MENU_TEXT_BULK_LOGIN, "primary"), styled_kb_btn(MENU_TEXT_BULK_EXPORT, "danger")],
         ],
         resize_keyboard=True,
     )
@@ -870,32 +898,27 @@ def build_admin_keyboard() -> InlineKeyboardMarkup:
 
 def format_welcome_message(user_id: int) -> str:
     st = get_user_stats(user_id)
-    mini_note = (
-        f"Mini Web: {MINI_WEB_URL}"
-        if MINI_WEB_URL.startswith("https://")
-        else "Mini Web: HTTPS URL (MINI_WEB_URL) set karein."
-    )
+    web_url = get_mini_web_url()
     return (
-        "Welcome to GBX Swiggy Pro Bot\n"
-        "You can use mini web for orders.\n"
-        f"{mini_note}\n\n"
-        f"Status: {st['status']}\n"
-        f"Total Accounts: {st['accounts_count']}\n"
-        f"Total Orders: {st['orders_count']}\n"
-        f"Balance: ₹{st['total_balance']:.2f}\n"
-        f"Order Fee: ₹{st['order_fee']:.2f}"
+        "🚀 <b>Welcome to GBX Swiggy Pro Bot</b>\n\n"
+        "📱 <b>You can use mini web for orders.</b>\n\n"
+        f"🟢 <b>Status:</b> <b>{html.escape(st['status'])}</b>\n\n"
+        f"👤 <b>Total Accounts:</b> <b>{st['accounts_count']}</b>\n\n"
+        f"📦 <b>Total Orders:</b> <b>{st['orders_count']}</b>\n\n"
+        f"💰 <b>Balance:</b> <b>₹{st['total_balance']:.2f}</b>\n\n"
+        f"💸 <b>Order Fee:</b> <b>₹{st['order_fee']:.2f}</b>\n\n"
+        f"🌐 <b>Mini Web:</b> <code>{html.escape(web_url)}</code>"
     )
 
 
 def format_wallet_message(stats: dict[str, Any]) -> str:
     return (
         "💰 <b>My Wallet</b>\n\n"
-        "Manage your funds and top up instantly via UPI QR.\n\n"
-        f"• <b>Available Balance:</b> <b>₹{stats['wallet_balance']:.2f}</b>\n"
-        f"• <b>Referral Balance:</b> <b>₹{stats['referral_earnings']:.2f}</b>\n"
-        f"• <b>Total Balance:</b> <b>₹{stats['total_balance']:.2f}</b>\n\n"
-        f"➕ <b>Add Minimum ₹{MIN_WALLET_TOPUP:g}</b>\n"
-        "Please select a top-up amount below or enter a custom amount:"
+        "🏦 <b>Manage your funds and top up instantly via UPI QR.</b>\n\n"
+        f"💵 <b>Available Balance:</b> <b>₹{stats['wallet_balance']:.2f}</b>\n\n"
+        f"🎁 <b>Referral Balance:</b> <b>₹{stats['referral_earnings']:.2f}</b>\n\n"
+        f"📊 <b>Total Balance:</b> <b>₹{stats['total_balance']:.2f}</b>\n\n"
+        f"➕ <b>Minimum Top-Up:</b> <b>₹{MIN_WALLET_TOPUP:g}</b>"
     )
 
 
@@ -909,12 +932,12 @@ async def send_upi_qr(update: Update, context: ContextTypes.DEFAULT_TYPE, amount
     upi_id = get_active_upi_id()
     qr_bio, upi_url = generate_upi_qr(amount, order_note=txid, upi_id=upi_id)
     caption = (
-        f"🧾 <b>Wallet Top-up QR</b>\n"
-        f"• <b>Txn ID:</b> <code>{html.escape(txid)}</code>\n"
-        f"• <b>Amount:</b> <b>₹{amount:.2f}</b>\n"
-        f"• <b>UPI ID:</b> <code>{html.escape(upi_id)}</code>\n"
-        f"• <b>UPI Link:</b> <code>{html.escape(upi_url)}</code>\n\n"
-        "Pay and send your UTR/Ref number to verify."
+        "🧾 <b>Wallet Top-Up QR</b>\n\n"
+        f"🔖 <b>Txn ID:</b> <code>{html.escape(txid)}</code>\n\n"
+        f"💰 <b>Amount:</b> <b>₹{amount:.2f}</b>\n\n"
+        f"🏦 <b>UPI ID:</b> <code>{html.escape(upi_id)}</code>\n\n"
+        f"🔗 <b>UPI Link:</b> <code>{html.escape(upi_url)}</code>\n\n"
+        "📲 <b>Complete payment and send your UTR/Ref number to verify.</b>"
     )
     if update.callback_query and update.callback_query.message:
         try:
@@ -928,27 +951,37 @@ async def send_upi_qr(update: Update, context: ContextTypes.DEFAULT_TYPE, amount
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.effective_chat or update.effective_chat.type != "private" or not update.message:
         return
+    clear_pending_states(context)
     user = update.effective_user
     unjoined = await get_unjoined_channels(context.bot, user.id)
     if unjoined:
         await update.message.reply_text(
-            "Bot use karne ke liye pehle niche diye gaye channels/group join karein:",
+            "🔐 <b>Access Verification Required</b>\n\n"
+            "📢 <b>Please join all required channels/groups below to continue:</b>",
             reply_markup=build_force_sub_keyboard(unjoined),
+            parse_mode="HTML",
         )
         return
     fb_ref(f"bot_users/{user.id}").update({"user_id": user.id, "username": user.username or "", "verified": True})
-    await update.message.reply_text(format_welcome_message(user.id), reply_markup=build_main_menu_keyboard())
+    await update.message.reply_text(
+        format_welcome_message(user.id),
+        reply_markup=build_main_menu_keyboard(),
+        parse_mode="HTML",
+    )
 
 
 async def key_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.effective_chat or update.effective_chat.type != "private" or not update.message:
         return
+    clear_pending_states(context)
     user = update.effective_user
     if not user:
         return
     access_key = get_or_create_user_access_key(user.id)
     await update.message.reply_text(
-        f"Here Is Your Access Key\n<code>{html.escape(access_key)}</code>",
+        "🔑 <b>Here Is Your Access Key</b>\n\n"
+        f"🛡 <code>{html.escape(access_key)}</code>\n\n"
+        "📌 <b>Permanent key bound to your Telegram account.</b>",
         parse_mode="HTML",
     )
 
@@ -956,11 +989,14 @@ async def key_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.effective_chat or update.effective_chat.type != "private" or not update.message:
         return
+    clear_pending_states(context)
     user = update.effective_user
     if not user or user.id != ADMIN_CHAT_ID:
         return
     await update.message.reply_text(
-        f"🛡️ <b>Admin Panel</b>\nCurrent Order Fee: <b>₹{get_order_fee():.2f}</b>",
+        "🛡️ <b>Admin Control Panel</b>\n\n"
+        f"💸 <b>Current Order Fee:</b> <b>₹{get_order_fee():.2f}</b>\n\n"
+        "⚙️ <b>Select an administrative action below:</b>",
         reply_markup=build_admin_keyboard(),
         parse_mode="HTML",
     )
@@ -976,58 +1012,91 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if data == "verify_subs":
         unjoined = await get_unjoined_channels(context.bot, user.id)
         if unjoined:
-            await query.answer("Abhi sabhi channels/group join nahi hue hain.", show_alert=True)
+            await query.answer("Sabhi channels/group join karna zaroori hai.", show_alert=True)
             return
+        clear_pending_states(context)
         fb_ref(f"bot_users/{user.id}").update({"user_id": user.id, "username": user.username or "", "verified": True})
         await query.answer("Verified!")
-        await context.bot.send_message(chat_id=query.message.chat.id, text=format_welcome_message(user.id), reply_markup=build_main_menu_keyboard())
+        await context.bot.send_message(
+            chat_id=query.message.chat.id,
+            text=format_welcome_message(user.id),
+            reply_markup=build_main_menu_keyboard(),
+            parse_mode="HTML",
+        )
         return
 
     if data == "back_to_home":
-        context.user_data.clear()
+        clear_pending_states(context)
         await query.answer()
-        await query.edit_message_text(format_welcome_message(user.id))
+        await query.edit_message_text(format_welcome_message(user.id), parse_mode="HTML")
         return
 
     if data == "wallet_claim_coupon":
+        clear_pending_states(context)
         context.user_data["awaiting_promo_coupon"] = True
         await query.answer()
-        await query.message.reply_text("🎟️ Enter your coupon code (e.g. <code>GBX-XXXXXXXXXX</code>):", parse_mode="HTML")
+        await query.message.reply_text(
+            "🎟️ <b>Claim Promo Coupon</b>\n\n"
+            "✍️ <b>Enter your coupon code</b> (e.g. <code>GBX-XXXXXXXXXX</code>):",
+            parse_mode="HTML",
+        )
         return
 
     if data.startswith("wallet_amt:"):
+        clear_pending_states(context)
         amt = float(data.split(":", 1)[1])
         await query.answer()
         await send_upi_qr(update, context, amt)
         return
 
     if data == "wallet_custom":
+        clear_pending_states(context)
         context.user_data["awaiting_wallet_amount"] = True
         await query.answer()
-        await query.message.reply_text(f"✏️ Enter custom amount (₹{MIN_WALLET_TOPUP:g} - ₹{MAX_WALLET_TOPUP:g}):")
+        await query.message.reply_text(
+            "✏️ <b>Custom Top-Up Amount</b>\n\n"
+            f"💰 <b>Allowed Range:</b> <b>₹{MIN_WALLET_TOPUP:g} - ₹{MAX_WALLET_TOPUP:g}</b>",
+            parse_mode="HTML",
+        )
         return
 
     if user.id != ADMIN_CHAT_ID:
         await query.answer("Admin only.", show_alert=True)
         return
 
+    clear_pending_states(context)
     if data == "admin_broadcast":
         context.user_data["admin_state"] = "broadcast_msg"
         await query.answer()
-        await query.message.reply_text("📢 Send the broadcast message for all users:")
+        await query.message.reply_text(
+            "📢 <b>Broadcast Message</b>\n\n"
+            "✍️ <b>Send the message you want to deliver to all users:</b>",
+            parse_mode="HTML",
+        )
     elif data == "admin_user_list":
         uids = list_all_user_ids()
         await query.answer()
-        preview = "\n".join(f"• <code>{html.escape(u)}</code>" for u in uids[:100]) or "No users found."
-        await query.message.reply_text(f"👥 <b>Total Users:</b> {len(uids)}\n{preview}", parse_mode="HTML")
+        preview = "\n".join(f"👤 <code>{html.escape(u)}</code>" for u in uids[:100]) or "No users found."
+        await query.message.reply_text(
+            f"👥 <b>Registered Users:</b> <b>{len(uids)}</b>\n\n{preview}",
+            parse_mode="HTML",
+        )
     elif data == "admin_change_fee":
         context.user_data["admin_state"] = "change_fee"
         await query.answer()
-        await query.message.reply_text("💸 Enter new order fee amount (e.g. 5 or 12.50):")
+        await query.message.reply_text(
+            "💸 <b>Update Order Fee</b>\n\n"
+            "✍️ <b>Enter new per-order fee</b> (e.g. <code>5</code> or <code>12.50</code>):",
+            parse_mode="HTML",
+        )
     elif data == "admin_create_coupon":
         context.user_data["admin_state"] = "coupon_amount"
         await query.answer()
-        await query.message.reply_text("🎟️ Enter coupon amount (₹):")
+        await query.message.reply_text(
+            "🎟️ <b>Create Bot Coupon</b>\n\n"
+            "💰 <b>Enter coupon credit amount (₹):</b>",
+            parse_mode="HTML",
+        )
 
 
 async def handle_bulk_upload(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1037,7 +1106,11 @@ async def handle_bulk_upload(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return
     doc = update.message.document
     if not doc:
-        await update.message.reply_text("Kripya .js, .json, .txt ya .zip file bhejein.")
+        await update.message.reply_text(
+            "⚠️ <b>Invalid Attachment</b>\n\n"
+            "📎 <b>Please send a .js, .json, .txt, or .zip file.</b>",
+            parse_mode="HTML",
+        )
         return
 
     tg_file = await doc.get_file()
@@ -1057,9 +1130,12 @@ async def handle_bulk_upload(update: Update, context: ContextTypes.DEFAULT_TYPE)
         "accounts_count": len(merged_list),
         "sessions_json": json.dumps(merged_list, ensure_ascii=False),
     })
-    context.user_data["awaiting_bulk_login"] = False
+    clear_pending_states(context)
     await update.message.reply_text(
-        f"✅ Bulk Login complete! Extracted: {len(sessions)} | Total saved accounts: {len(merged_list)}"
+        "✅ <b>Bulk Login Completed</b>\n\n"
+        f"📥 <b>Extracted Sessions:</b> <b>{len(sessions)}</b>\n\n"
+        f"👤 <b>Total Saved Accounts:</b> <b>{len(merged_list)}</b>",
+        parse_mode="HTML",
     )
 
 
@@ -1069,10 +1145,60 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     user = update.effective_user
     raw_text = (update.message.text or "").strip()
 
+    # Always prioritize menu options and clear stale pending states first
+    if raw_text in ALL_MENU_LABELS:
+        clear_pending_states(context)
+        if raw_text == MENU_TEXT_WEB:
+            web_url = get_mini_web_url()
+            kb = InlineKeyboardMarkup([[styled_inline_btn(MENU_TEXT_WEB, "primary", web_app=WebAppInfo(url=web_url))]])
+            await update.message.reply_text(
+                "🚀 <b>GBX Swiggy Pro Mini Web</b>\n\n"
+                f"🌐 <b>Endpoint:</b> <code>{html.escape(web_url)}</code>\n\n"
+                "📲 <b>Tap below to launch the Mini Web directly.</b>",
+                reply_markup=kb,
+                parse_mode="HTML",
+            )
+        elif raw_text == MENU_TEXT_WALLET:
+            stats = get_user_stats(user.id)
+            await update.message.reply_text(
+                format_wallet_message(stats),
+                reply_markup=build_wallet_keyboard(),
+                parse_mode="HTML",
+            )
+        elif raw_text == MENU_TEXT_BUY:
+            kb = InlineKeyboardMarkup(
+                [[styled_inline_btn(MENU_TEXT_BUY, "success", url=f"https://t.me/{BUY_ACCOUNT_BOT.lstrip('@')}")]]
+            )
+            await update.message.reply_text(
+                "🛒 <b>Account Purchase</b>\n\n"
+                f"🤖 <b>Official Store:</b> <b>{html.escape(BUY_ACCOUNT_BOT)}</b>",
+                reply_markup=kb,
+                parse_mode="HTML",
+            )
+        elif raw_text == MENU_TEXT_BULK_LOGIN:
+            context.user_data["awaiting_bulk_login"] = True
+            await update.message.reply_text(
+                "📥 <b>Bulk Session Import</b>\n\n"
+                "📎 <b>Send any .js, .json, .txt, or .zip file to extract and save sessions.</b>",
+                parse_mode="HTML",
+            )
+        elif raw_text == MENU_TEXT_BULK_EXPORT:
+            stats = get_user_stats(user.id)
+            export_payload = json.dumps(stats["sessions"], ensure_ascii=False, indent=2)
+            bio = io.BytesIO(export_payload.encode("utf-8"))
+            bio.name = f"bulk_export_{user.id}.txt"
+            await update.message.reply_document(
+                document=bio,
+                caption=f"📤 <b>Bulk Export Ready</b> — <b>{len(stats['sessions'])}</b> sessions",
+                parse_mode="HTML",
+            )
+        return
+
+    # Admin multi-step states
     if user.id == ADMIN_CHAT_ID and context.user_data.get("admin_state"):
         st = context.user_data["admin_state"]
         if st == "broadcast_msg":
-            context.user_data.pop("admin_state", None)
+            clear_pending_states(context)
             uids = list_all_user_ids()
             sent = 0
             for uid in uids:
@@ -1082,85 +1208,90 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                     await asyncio.sleep(0.05)
                 except Exception:
                     pass
-            await update.message.reply_text(f"✅ Broadcast sent to {sent}/{len(uids)} users.")
+            await update.message.reply_text(
+                "✅ <b>Broadcast Completed</b>\n\n"
+                f"📨 <b>Delivered:</b> <b>{sent}/{len(uids)}</b> users",
+                parse_mode="HTML",
+            )
             return
 
         if st == "change_fee":
             ok, amount, err = validate_custom_wallet_amount(raw_text)
             if not ok and raw_text not in ("0", "0.0", "0.00"):
-                await update.message.reply_text(f"❌ {err}")
+                await update.message.reply_text(f"❌ <b>Invalid Fee:</b> {html.escape(err)}", parse_mode="HTML")
                 return
             fee = 0.0 if raw_text in ("0", "0.0", "0.00") else amount
             set_order_fee(fee)
-            context.user_data.pop("admin_state", None)
-            await update.message.reply_text(f"✅ Order fee updated to ₹{fee:.2f}.")
+            clear_pending_states(context)
+            await update.message.reply_text(
+                "✅ <b>Order Fee Updated</b>\n\n"
+                f"💸 <b>New Fee:</b> <b>₹{fee:.2f}</b>",
+                parse_mode="HTML",
+            )
             return
 
         if st == "coupon_amount":
             ok, amount, err = validate_custom_wallet_amount(raw_text)
             if not ok:
-                await update.message.reply_text(f"❌ {err}")
+                await update.message.reply_text(f"❌ <b>Invalid Amount:</b> {html.escape(err)}", parse_mode="HTML")
                 return
             context.user_data["coupon_draft_amount"] = amount
             context.user_data["admin_state"] = "coupon_users"
-            await update.message.reply_text("👥 Enter max user count for this coupon:")
-            return
-
-        if st == "coupon_users":
-            if not re.fullmatch(r"\d+", raw_text) or int(raw_text) < 1:
-                await update.message.reply_text("❌ Enter a valid positive integer for user count.")
-                return
-            amount = float(context.user_data.pop("coupon_draft_amount", 0.0))
-            context.user_data.pop("admin_state", None)
-            coupon = create_bot_promo_coupon(amount=amount, max_users=int(raw_text))
             await update.message.reply_text(
-                "🎉 <b>Coupon Created for Bot</b>\n"
-                f"• <b>Code:</b> <code>{html.escape(coupon['code'])}</code>\n"
-                f"• <b>Amount:</b> ₹{coupon['amount']:.2f}\n"
-                f"• <b>Max Users:</b> {coupon['max_users']}",
+                "👥 <b>Coupon User Limit</b>\n\n"
+                "✍️ <b>Enter maximum users allowed to claim this coupon:</b>",
                 parse_mode="HTML",
             )
             return
 
+        if st == "coupon_users":
+            if not re.fullmatch(r"\d+", raw_text) or int(raw_text) < 1:
+                await update.message.reply_text(
+                    "❌ <b>Invalid Count</b>\n\n"
+                    "✍️ <b>Enter a valid positive integer for user count.</b>",
+                    parse_mode="HTML",
+                )
+                return
+            amount = float(context.user_data.pop("coupon_draft_amount", 0.0))
+            clear_pending_states(context)
+            coupon = create_bot_promo_coupon(amount=amount, max_users=int(raw_text))
+            await update.message.reply_text(
+                "🎉 <b>Bot Coupon Created</b>\n\n"
+                f"🎟️ <b>Code:</b> <code>{html.escape(coupon['code'])}</code>\n\n"
+                f"💰 <b>Amount:</b> <b>₹{coupon['amount']:.2f}</b>\n\n"
+                f"👥 <b>Max Users:</b> <b>{coupon['max_users']}</b>",
+                parse_mode="HTML",
+            )
+            return
+
+    # User awaiting promo coupon claim
     if context.user_data.get("awaiting_promo_coupon"):
         res = redeem_bot_promo_coupon(user.id, raw_text)
         if not res.get("ok"):
-            await update.message.reply_text(f"❌ {html.escape(str(res.get('reason', '')))}", parse_mode="HTML")
+            await update.message.reply_text(
+                f"❌ <b>Claim Failed</b>\n\n{html.escape(str(res.get('reason', '')))}",
+                parse_mode="HTML",
+            )
             return
-        context.user_data.pop("awaiting_promo_coupon", None)
+        clear_pending_states(context)
         await update.message.reply_text(
-            "🎉 <b>Coupon Claimed Successfully!</b>\n"
-            f"• <b>Code:</b> <code>{html.escape(res['code'])}</code>\n"
-            f"• <b>Amount Added:</b> ₹{res['amount']:.2f}\n"
-            f"• <b>Total Balance:</b> ₹{res['total_balance']:.2f}",
+            "🎉 <b>Coupon Claimed Successfully</b>\n\n"
+            f"🎟️ <b>Code:</b> <code>{html.escape(res['code'])}</code>\n\n"
+            f"💵 <b>Amount Credited:</b> <b>₹{res['amount']:.2f}</b>\n\n"
+            f"💰 <b>Total Balance:</b> <b>₹{res['total_balance']:.2f}</b>",
             parse_mode="HTML",
         )
         return
 
+    # User awaiting custom wallet amount
     if context.user_data.get("awaiting_wallet_amount"):
         ok, amount, err = validate_custom_wallet_amount(raw_text)
         if not ok:
-            await update.message.reply_text(f"❌ {err}")
+            await update.message.reply_text(f"❌ <b>Invalid Amount:</b> {html.escape(err)}", parse_mode="HTML")
             return
-        context.user_data.pop("awaiting_wallet_amount", None)
+        clear_pending_states(context)
         await send_upi_qr(update, context, amount)
         return
-
-    if raw_text == "💰 Wallet":
-        stats = get_user_stats(user.id)
-        await update.message.reply_text(format_wallet_message(stats), reply_markup=build_wallet_keyboard(), parse_mode="HTML")
-    elif raw_text == "🛒 Buy Account":
-        kb = InlineKeyboardMarkup([[styled_inline_btn("🛒 Buy Account", "success", url=f"https://t.me/{BUY_ACCOUNT_BOT.lstrip('@')}")]])
-        await update.message.reply_text(f"Account lene ke liye {BUY_ACCOUNT_BOT} par jayein:", reply_markup=kb)
-    elif raw_text == "📥 Bulk Login":
-        context.user_data["awaiting_bulk_login"] = True
-        await update.message.reply_text("📥 Send your file (.js, .json, .txt, .zip) to import sessions.")
-    elif raw_text == "📤 Bulk Export":
-        stats = get_user_stats(user.id)
-        export_payload = json.dumps(stats["sessions"], ensure_ascii=False, indent=2)
-        bio = io.BytesIO(export_payload.encode("utf-8"))
-        bio.name = f"bulk_export_{user.id}.txt"
-        await update.message.reply_document(document=bio, caption=f"📤 Bulk Export ({len(stats['sessions'])} sessions)")
 
 
 async def post_init(app: Application) -> None:
