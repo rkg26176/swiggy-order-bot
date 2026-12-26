@@ -492,6 +492,7 @@ _MEM_STORE: dict[str, Any] = {
     "used_utrs": {},
     "users": {},
     "bot_users": {},
+    "access_keys": {},
 }
 
 
@@ -687,12 +688,15 @@ def get_or_create_user_access_key(user_id: int) -> str:
     doc = ref.get() or {}
     existing = str(doc.get("access_key") or "").strip().upper()
     if re.fullmatch(r"GBX-SWG-[A-Z0-9]{4}-[A-Z0-9]{3}", existing):
-        return existing
-    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-    part1 = "".join(secrets.choice(alphabet) for _ in range(4))
-    part2 = "".join(secrets.choice(alphabet) for _ in range(3))
-    key = f"GBX-SWG-{part1}-{part2}"
-    ref.update({"access_key": key})
+        key = existing
+    else:
+        alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+        part1 = "".join(secrets.choice(alphabet) for _ in range(4))
+        part2 = "".join(secrets.choice(alphabet) for _ in range(3))
+        key = f"GBX-SWG-{part1}-{part2}"
+        ref.update({"access_key": key, "user_id": int(user_id)})
+    fb_ref(f"access_keys/{key}").update({"key": key, "user_id": int(user_id), "active": True})
+    fb_ref(f"users/{user_id}").update({"access_key": key, "user_id": int(user_id)})
     return key
 
 
@@ -765,7 +769,8 @@ def redeem_bot_promo_coupon(user_id: int, raw_code: str) -> dict[str, Any]:
     prev_avail = float(user.get("wallet_balance", 0.0))
     new_avail = round(prev_avail + amount, 2)
     ref_bal = float(user.get("referral_earnings", 0.0))
-    uref.update({"wallet_balance": new_avail})
+    uref.update({"wallet_balance": new_avail, "user_id": int(user_id)})
+    fb_ref(f"bot_users/{user_id}").update({"user_id": int(user_id), "wallet_balance": new_avail})
     return {
         "ok": True,
         "code": clean_code,
@@ -898,7 +903,6 @@ def build_admin_keyboard() -> InlineKeyboardMarkup:
 
 def format_welcome_message(user_id: int) -> str:
     st = get_user_stats(user_id)
-    web_url = get_mini_web_url()
     return (
         "🚀 <b>Welcome to GBX Swiggy Pro Bot</b>\n\n"
         "📱 <b>You can use mini web for orders.</b>\n\n"
@@ -906,8 +910,7 @@ def format_welcome_message(user_id: int) -> str:
         f"👤 <b>Total Accounts:</b> <b>{st['accounts_count']}</b>\n\n"
         f"📦 <b>Total Orders:</b> <b>{st['orders_count']}</b>\n\n"
         f"💰 <b>Balance:</b> <b>₹{st['total_balance']:.2f}</b>\n\n"
-        f"💸 <b>Order Fee:</b> <b>₹{st['order_fee']:.2f}</b>\n\n"
-        f"🌐 <b>Mini Web:</b> <code>{html.escape(web_url)}</code>"
+        f"💸 <b>Order Fee:</b> <b>₹{st['order_fee']:.2f}</b>"
     )
 
 
@@ -963,6 +966,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
         return
     fb_ref(f"bot_users/{user.id}").update({"user_id": user.id, "username": user.username or "", "verified": True})
+    fb_ref(f"users/{user.id}").update({"user_id": user.id, "username": user.username or ""})
     await update.message.reply_text(
         format_welcome_message(user.id),
         reply_markup=build_main_menu_keyboard(),
@@ -1016,6 +1020,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             return
         clear_pending_states(context)
         fb_ref(f"bot_users/{user.id}").update({"user_id": user.id, "username": user.username or "", "verified": True})
+        fb_ref(f"users/{user.id}").update({"user_id": user.id, "username": user.username or ""})
         await query.answer("Verified!")
         await context.bot.send_message(
             chat_id=query.message.chat.id,
@@ -1130,6 +1135,10 @@ async def handle_bulk_upload(update: Update, context: ContextTypes.DEFAULT_TYPE)
         "accounts_count": len(merged_list),
         "sessions_json": json.dumps(merged_list, ensure_ascii=False),
     })
+    fb_ref(f"users/{user.id}").update({
+        "accounts_count": len(merged_list),
+        "sessions_json": json.dumps(merged_list, ensure_ascii=False),
+    })
     clear_pending_states(context)
     await update.message.reply_text(
         "✅ <b>Bulk Login Completed</b>\n\n"
@@ -1153,7 +1162,6 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             kb = InlineKeyboardMarkup([[styled_inline_btn(MENU_TEXT_WEB, "primary", web_app=WebAppInfo(url=web_url))]])
             await update.message.reply_text(
                 "🚀 <b>GBX Swiggy Pro Mini Web</b>\n\n"
-                f"🌐 <b>Endpoint:</b> <code>{html.escape(web_url)}</code>\n\n"
                 "📲 <b>Tap below to launch the Mini Web directly.</b>",
                 reply_markup=kb,
                 parse_mode="HTML",
