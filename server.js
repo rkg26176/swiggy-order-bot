@@ -2,7 +2,7 @@ const express = require('express');
 const crypto = require('crypto');
 const path = require('path');
 const fs = require('fs');
-const { admin, db } = require('./firebase-init');
+const { admin, db } = require(fs.existsSync(path.join(__dirname, 'firebase_init.js')) ? './firebase_init' : './firebase-init');
 
 const app = express();
 app.use(express.json({ limit: '5mb' }));
@@ -19,6 +19,64 @@ const CHANNELS = {
   "-1003197501531": { name: "📢 GBX ZONE", url: "https://t.me/+f2mWfDs6EUIxYTBl" },
   "-1003862251237": { name: "💬 Join Group Chat (GC)", url: "https://t.me/+O_-kEF2f5f1kMjdl" }
 };
+
+// ─── DEVICE SPOOFER (MERGED FROM device_spoofer.py) ───
+const ANDROID_PROFILES = [
+  {
+    device_model: 'Pixel 8 Pro',
+    os_version: '14',
+    build_id: 'AP2A.240905.003',
+    app_version: '4.68.0',
+    user_agent: 'Swiggy-Android/4.68.0 (Android 14; Pixel 8 Pro; build AP2A.240905.003)'
+  },
+  {
+    device_model: 'OnePlus 12R',
+    os_version: '14',
+    build_id: 'CPH2585_14.0.0.830',
+    app_version: '4.68.0',
+    user_agent: 'Swiggy-Android/4.68.0 (Android 14; OnePlus 12R; build CPH2585_14.0.0.830)'
+  },
+  {
+    device_model: 'Galaxy S24 Ultra',
+    os_version: '14',
+    build_id: 'UP1A.231005.007',
+    app_version: '4.67.2',
+    user_agent: 'Swiggy-Android/4.67.2 (Android 14; SM-S928B; build UP1A.231005.007)'
+  }
+];
+
+function buildDeviceProfile(seed) {
+  const digest = crypto.createHash('sha256').update(String(seed || 'default')).digest('hex');
+  const profileIdx = parseInt(digest.slice(16, 20), 16) % ANDROID_PROFILES.length;
+  const base = ANDROID_PROFILES[profileIdx];
+  const jitterSeed = parseInt(digest.slice(0, 8), 16) / 0xffffffff;
+  return {
+    device_id: digest.slice(0, 16),
+    tid: `tid_${digest.slice(16, 40)}`,
+    sid: `sid_${digest.slice(40, 64)}`,
+    device_model: base.device_model,
+    os_version: base.os_version,
+    build_id: base.build_id,
+    app_version: base.app_version,
+    user_agent: base.user_agent,
+    lat_jitter: Number(((jitterSeed - 0.5) * 0.0004).toFixed(6))
+  };
+}
+
+function buildSwiggyHeaders(mobile, sessionToken = null, extra = null) {
+  const profile = buildDeviceProfile(mobile || 'guest');
+  const headers = {
+    'User-Agent': profile.user_agent,
+    'X-Device-Id': profile.device_id,
+    'X-Tid': profile.tid,
+    'X-Sid': profile.sid,
+    Accept: 'application/json',
+    'Content-Type': 'application/json'
+  };
+  if (sessionToken) headers.Authorization = `Bearer ${sessionToken}`;
+  if (extra && typeof extra === 'object') Object.assign(headers, extra);
+  return headers;
+}
 
 const GBX_KEY_RE = /^GBX-SWG-[A-Z0-9]{4}-[A-Z0-9]{3}$/;
 const LEGACY_KEY_RE = /^SWG-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/;
@@ -142,7 +200,7 @@ app.get('/api/maintenance', async (req, res) => {
     const snap = await db.collection('config').doc('maintenance').get();
     const maintenance = snap.exists ? Boolean(snap.data().maintenance) : false;
     res.json({ success: true, maintenance });
-  } catch (e) {
+  } catch {
     res.json({ success: true, maintenance: false });
   }
 });
@@ -228,7 +286,8 @@ app.get('/api/profile/:mobile', async (req, res) => {
     .limit(1)
     .get();
   if (snap.empty) return res.json({ success: false, expired: true });
-  res.json({ success: true, expired: false, profile: snap.docs[0].data() });
+  const profile = snap.docs[0].data();
+  res.json({ success: true, expired: false, profile, device: buildDeviceProfile(mobile) });
 });
 
 app.get('/api/sessions', async (req, res) => {
@@ -243,9 +302,18 @@ app.post('/api/auth/import_json', async (req, res) => {
   const telegramUserId = ownerKey.startsWith('tg_') ? ownerKey.slice(3) : '';
   const mobile = String(req.body?.mobile || req.body?.phone || '').replace(/\D/g, '').slice(-10);
   if (!mobile) return res.json({ success: false, error: 'mobile required' });
-  const record = { ...req.body, mobile, ownerKey, telegramUserId, updatedAt: new Date().toISOString() };
+  const device = buildDeviceProfile(mobile);
+  const record = {
+    ...req.body,
+    mobile,
+    ownerKey,
+    telegramUserId,
+    device_model: req.body?.device_model || device.device_model,
+    device_id: req.body?.device_id || device.device_id,
+    updatedAt: new Date().toISOString()
+  };
   await db.collection('sessions').doc(`${ownerKey}_${mobile}`).set(record, { merge: true });
-  res.json({ success: true, mobile });
+  res.json({ success: true, mobile, device });
 });
 
 app.get('/api/addresses/:mobile', async (req, res) => {
@@ -358,10 +426,13 @@ app.get('/api/offers/claimed', async (req, res) => {
 
 app.all('/api/*', async (req, res) => {
   const ownerKey = await resolveOwnerKey(req);
+  const mobile = String(req.body?.mobile || req.query?.mobile || '');
+  const requestHeadersPreview = buildSwiggyHeaders(mobile);
   await db.collection('api_audit').add({
     ownerKey,
     method: req.method,
     path: req.path,
+    deviceId: requestHeadersPreview['X-Device-Id'],
     createdAt: admin.firestore.FieldValue.serverTimestamp()
   });
   res.json({ success: true, note: 'Firestore backend active.' });
@@ -613,12 +684,15 @@ async function handleTelegramUpdate(update) {
     for (const s of sessions) {
       const mobile = String(s.mobile || s.phone || '').replace(/\D/g, '').slice(-10);
       const docId = mobile ? `${ownerKey}_${mobile}` : `${ownerKey}_${++count}`;
+      const device = buildDeviceProfile(mobile || count);
       batch.set(db.collection('sessions').doc(docId), {
         ...s,
         mobile: mobile || s.mobile || '',
         ownerKey,
         telegramUserId: String(user.id),
         accessKey,
+        device_model: s.device_model || device.device_model,
+        device_id: s.device_id || device.device_id,
         updatedAt: new Date().toISOString()
       }, { merge: true });
     }
