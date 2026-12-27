@@ -60,6 +60,9 @@ MAX_UTR_ATTEMPTS = 3
 UTR_RECHECK_COOLDOWN_SECONDS = 10
 PAYMENT_SESSION_TTL_SECONDS = 15 * 60
 
+UPI_ID_RE = re.compile(r"^[a-zA-Z0-9._-]{2,256}@[a-zA-Z]{2,64}$")
+UTR_RE = re.compile(r"^\d{12}$")
+
 CHANNELS: Dict[str, Dict[str, str]] = {
     "-1003332858806": {"name": "📢 GBX LOOT", "url": "https://t.me/+6ByfGDRBKgsxMjZl"},
     "-1003630519339": {"name": "📢 GBX EARN", "url": "https://t.me/+OWrCoeF-JutmNjg1"},
@@ -513,12 +516,18 @@ def extract_json_sessions_from_upload(filename: str, data: bytes) -> list[dict[s
 
 # ─── STORAGE LAYER (RTDB + FIRESTORE REST FALLBACK) ───
 _MEM_STORE: dict[str, Any] = {
-    "config": {"upi_id": "merchant@upi", "order_fee": 0.0, "proxies": {"list": [], "count": 0}},
+    "config": {
+        "upi_id": "merchant@upi",
+        "upi": {"upi_id": "merchant@upi"},
+        "order_fee": {"fee": 0.0},
+        "proxies": {"list": [], "count": 0},
+    },
     "bot_promo_coupons": {},
     "wallet_deposits": {},
     "used_utrs": {},
     "users": {},
     "bot_users": {},
+    "wallets": {},
     "access_keys": {},
 }
 
@@ -700,15 +709,26 @@ def list_all_user_ids() -> list[str]:
     return sorted(ids)
 
 
-# ─── WALLET, QR, ACCESS KEY & COUPON HELPERS ───
+# ─── WALLET, UPI, QR, ACCESS KEY & COUPON HELPERS ───
 def get_active_upi_id() -> str:
-    val = fb_ref("config/upi_id").get()
-    if isinstance(val, str) and val.strip():
-        return val.strip()
     doc = fb_ref("config/upi").get()
     if isinstance(doc, dict) and str(doc.get("upi_id") or "").strip():
         return str(doc["upi_id"]).strip()
+    val = fb_ref("config/upi_id").get()
+    if isinstance(val, str) and val.strip():
+        return val.strip()
     return "merchant@upi"
+
+
+def set_active_upi_id(new_upi_id: str) -> str:
+    clean = str(new_upi_id or "").strip()
+    fb_ref("config/upi").set({
+        "upi_id": clean,
+        "updatedBy": ADMIN_CHAT_ID,
+        "updatedAt": datetime.now(timezone.utc).isoformat(),
+    })
+    fb_ref("config/upi_id").set(clean)
+    return clean
 
 
 def get_order_fee() -> float:
@@ -762,6 +782,21 @@ def generate_upi_qr(amount: float, order_note: str = "OrderPayment", upi_id: str
     return bio, upi_url
 
 
+def adjust_wallet_balance(user_id: int, delta: float) -> Tuple[float, float]:
+    uref = fb_ref(f"users/{user_id}")
+    wref = fb_ref(f"wallets/{user_id}")
+    bref = fb_ref(f"bot_users/{user_id}")
+    u = uref.get() or {}
+    w = wref.get() or {}
+    b = bref.get() or {}
+    prev_avail = round(float(w.get("balance", u.get("wallet_balance", b.get("balance", 0.0)))), 2)
+    new_avail = round(prev_avail + float(delta), 2)
+    uref.update({"wallet_balance": new_avail, "user_id": int(user_id)})
+    bref.update({"user_id": int(user_id), "wallet_balance": new_avail, "balance": new_avail})
+    wref.update({"balance": new_avail, "updatedAt": datetime.now(timezone.utc).isoformat()})
+    return prev_avail, new_avail
+
+
 def create_bot_promo_coupon(amount: float, max_users: int) -> dict[str, Any]:
     now_iso = datetime.now(timezone.utc).isoformat()
     while True:
@@ -811,14 +846,9 @@ def redeem_bot_promo_coupon(user_id: int, raw_code: str) -> dict[str, Any]:
     if new_claimed_count >= max_users:
         updates["is_active"] = False
     cref.update(updates)
-    uref = fb_ref(f"users/{user_id}")
-    user = uref.get() or {}
-    prev_avail = float(user.get("wallet_balance", 0.0))
-    new_avail = round(prev_avail + amount, 2)
+    prev_avail, new_avail = adjust_wallet_balance(user_id, amount)
+    user = fb_ref(f"users/{user_id}").get() or {}
     ref_bal = float(user.get("referral_earnings", 0.0))
-    uref.update({"wallet_balance": new_avail, "user_id": int(user_id)})
-    fb_ref(f"bot_users/{user_id}").update({"user_id": int(user_id), "wallet_balance": new_avail, "balance": new_avail})
-    fb_ref(f"wallets/{user_id}").update({"balance": new_avail})
     return {
         "ok": True,
         "code": clean_code,
@@ -860,6 +890,7 @@ def create_payment_session(
     expires_ts = now_ts + PAYMENT_SESSION_TTL_SECONDS
     txid = f"TXN{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}{secrets.token_hex(3).upper()}"
     order_id = f"ORD{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}{secrets.token_hex(2).upper()}"
+    active_upi = get_active_upi_id()
     deps_ref = fb_ref("wallet_deposits")
     all_deps = deps_ref.get()
     cancelled_txids: list[str] = []
@@ -872,11 +903,25 @@ def create_payment_session(
     if cancel_updates:
         deps_ref.update(cancel_updates)
     session_data = {
-        "txid": txid, "order_id": order_id, "user_id": user_id, "chat_id": chat_id,
-        "qr_message_id": None, "admin_approval_message_id": None, "last_recheck_ts": 0,
-        "purpose": purpose, "slot_id": slot_id, "sub_id": sub_id, "quantity": int(quantity),
-        "amount": float(amount), "utr": "", "attempts": 0, "status": "pending",
-        "created_at": now_ts, "expires_at": expires_ts, "verified_at": "",
+        "txid": txid,
+        "order_id": order_id,
+        "user_id": user_id,
+        "chat_id": chat_id,
+        "upi_id": active_upi,
+        "qr_message_id": None,
+        "admin_approval_message_id": None,
+        "last_recheck_ts": 0,
+        "purpose": purpose,
+        "slot_id": slot_id,
+        "sub_id": sub_id,
+        "quantity": int(quantity),
+        "amount": float(amount),
+        "utr": "",
+        "attempts": 0,
+        "status": "pending",
+        "created_at": now_ts,
+        "expires_at": expires_ts,
+        "verified_at": "",
     }
     deps_ref.child(txid).set(session_data)
     return session_data, cancelled_txids
@@ -945,6 +990,7 @@ def build_admin_keyboard() -> InlineKeyboardMarkup:
             [styled_inline_btn("📢 Broadcast", "primary", callback_data="admin_broadcast")],
             [styled_inline_btn("👥 User List", "success", callback_data="admin_user_list")],
             [styled_inline_btn("🌐 Proxy Manager", "primary", callback_data="admin_proxy_menu")],
+            [styled_inline_btn("🏦 Change UPI ID", "success", callback_data="admin_change_upi")],
             [styled_inline_btn("💸 Change Order Fee", "primary", callback_data="admin_change_fee")],
             [styled_inline_btn("🎟️ Create Coupon for Bot", "danger", callback_data="admin_create_coupon")],
         ]
@@ -967,6 +1013,7 @@ def format_admin_menu_text() -> str:
     pool = get_proxy_pool()
     return (
         "🛡️ <b>Admin Control Panel</b>\n\n"
+        f"🏦 <b>Active UPI ID:</b> <code>{html.escape(get_active_upi_id())}</code>\n\n"
         f"💸 <b>Current Order Fee:</b> <b>₹{get_order_fee():.2f}</b>\n\n"
         f"🌐 <b>Saved Proxies:</b> <b>{len(pool)}</b>\n\n"
         "⚙️ <b>Select an administrative action below:</b>"
@@ -1018,7 +1065,7 @@ async def send_upi_qr(update: Update, context: ContextTypes.DEFAULT_TYPE, amount
         return
     session, _ = create_payment_session(user_id=user.id, amount=amount, chat_id=chat.id, purpose="wallet")
     txid = session["txid"]
-    upi_id = get_active_upi_id()
+    upi_id = session["upi_id"]
     qr_bio, upi_url = generate_upi_qr(amount, order_note=txid, upi_id=upi_id)
     context.user_data["awaiting_utr_txid"] = txid
     caption = (
@@ -1154,6 +1201,104 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await query.answer("Admin access required.", show_alert=True)
         return
 
+    # Admin deposit Accept / Reject handler
+    if data.startswith("dep_approve:") or data.startswith("dep_reject:"):
+        action, txid = data.split(":", 1)
+        dep_ref = fb_ref(f"wallet_deposits/{txid}")
+        dep = dep_ref.get()
+        if not isinstance(dep, dict):
+            await query.answer("Deposit session not found.", show_alert=True)
+            return
+        cur_status = str(dep.get("status") or "")
+        if cur_status in ("approved", "rejected"):
+            await query.answer(f"Already {cur_status}.", show_alert=True)
+            return
+
+        target_uid = int(dep.get("user_id", 0))
+        target_chat_id = int(dep.get("chat_id") or target_uid)
+        amount = round(float(dep.get("amount", 0.0)), 2)
+        utr = str(dep.get("utr") or "-")
+        upi_id = str(dep.get("upi_id") or get_active_upi_id())
+        now_ist = datetime.now(IST).strftime("%d/%m/%Y %I:%M %p IST")
+
+        if action == "dep_approve":
+            prev_bal, new_bal = adjust_wallet_balance(target_uid, amount)
+            dep_ref.update({
+                "status": "approved",
+                "approved_at": datetime.now(timezone.utc).isoformat(),
+                "approved_by": user.id,
+                "previous_balance": prev_bal,
+                "new_balance": new_bal,
+            })
+            if utr and UTR_RE.fullmatch(utr):
+                fb_ref(f"used_utrs/{utr}").update({"status": "approved", "approved_at": now_ist})
+            await query.answer("Deposit approved!")
+            updated_text = (
+                "✅ <b>DEPOSIT APPROVED</b>\n\n"
+                f"👤 <b>User ID:</b> <code>{target_uid}</code>\n"
+                f"🔖 <b>Txn ID:</b> <code>{html.escape(txid)}</code>\n"
+                f"🧾 <b>UTR:</b> <code>{html.escape(utr)}</code>\n"
+                f"🏦 <b>UPI ID:</b> <code>{html.escape(upi_id)}</code>\n"
+                f"💰 <b>Amount:</b> <b>₹{amount:.2f}</b>\n"
+                f"📊 <b>Balance:</b> ₹{prev_bal:.2f} → <b>₹{new_bal:.2f}</b>\n"
+                f"🕒 <b>Approved At:</b> {now_ist}"
+            )
+            try:
+                await query.edit_message_text(updated_text, parse_mode="HTML")
+            except TelegramError:
+                pass
+            try:
+                await context.bot.send_message(
+                    chat_id=target_chat_id,
+                    text=(
+                        "🎉 <b>Wallet Top-Up Approved</b>\n\n"
+                        f"🔖 <b>Txn ID:</b> <code>{html.escape(txid)}</code>\n"
+                        f"🧾 <b>UTR:</b> <code>{html.escape(utr)}</code>\n"
+                        f"💵 <b>Credited:</b> <b>₹{amount:.2f}</b>\n"
+                        f"💰 <b>New Balance:</b> <b>₹{new_bal:.2f}</b>"
+                    ),
+                    parse_mode="HTML",
+                )
+            except TelegramError:
+                pass
+        else:
+            dep_ref.update({
+                "status": "rejected",
+                "rejected_at": datetime.now(timezone.utc).isoformat(),
+                "rejected_by": user.id,
+            })
+            if utr and UTR_RE.fullmatch(utr):
+                fb_ref(f"used_utrs/{utr}").update({"status": "rejected", "rejected_at": now_ist})
+            await query.answer("Deposit rejected.")
+            updated_text = (
+                "❌ <b>DEPOSIT REJECTED</b>\n\n"
+                f"👤 <b>User ID:</b> <code>{target_uid}</code>\n"
+                f"🔖 <b>Txn ID:</b> <code>{html.escape(txid)}</code>\n"
+                f"🧾 <b>UTR:</b> <code>{html.escape(utr)}</code>\n"
+                f"🏦 <b>UPI ID:</b> <code>{html.escape(upi_id)}</code>\n"
+                f"💰 <b>Amount:</b> <b>₹{amount:.2f}</b>\n"
+                f"🕒 <b>Rejected At:</b> {now_ist}"
+            )
+            try:
+                await query.edit_message_text(updated_text, parse_mode="HTML")
+            except TelegramError:
+                pass
+            try:
+                await context.bot.send_message(
+                    chat_id=target_chat_id,
+                    text=(
+                        "❌ <b>Wallet Top-Up Rejected</b>\n\n"
+                        f"🔖 <b>Txn ID:</b> <code>{html.escape(txid)}</code>\n"
+                        f"🧾 <b>UTR:</b> <code>{html.escape(utr)}</code>\n"
+                        f"💰 <b>Amount:</b> <b>₹{amount:.2f}</b>\n"
+                        "Please contact support if you believe this is a mistake."
+                    ),
+                    parse_mode="HTML",
+                )
+            except TelegramError:
+                pass
+        return
+
     clear_pending_states(context)
     if data == "admin_back":
         await query.answer()
@@ -1169,6 +1314,18 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 reply_markup=build_admin_keyboard(),
                 parse_mode="HTML",
             )
+    elif data == "admin_change_upi":
+        context.user_data["admin_state"] = "change_upi"
+        await query.answer()
+        await query.message.reply_text(
+            "🏦 <b>Change UPI ID</b>\n\n"
+            f"📌 <b>Current UPI ID:</b> <code>{html.escape(get_active_upi_id())}</code>\n\n"
+            "✍️ <b>Send the new UPI ID</b> (example: <code>merchant@okicici</code>):",
+            reply_markup=InlineKeyboardMarkup(
+                [[styled_inline_btn("⬅️ Back to Admin", "primary", callback_data="admin_back")]]
+            ),
+            parse_mode="HTML",
+        )
     elif data == "admin_proxy_menu":
         await query.answer()
         try:
@@ -1352,6 +1509,25 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if user.id == ADMIN_CHAT_ID and context.user_data.get("admin_state"):
         st = context.user_data["admin_state"]
 
+        if st == "change_upi":
+            if not UPI_ID_RE.fullmatch(raw_text):
+                await update.message.reply_text(
+                    "❌ <b>Invalid UPI ID</b>\n\n"
+                    "Please enter a valid UPI ID format (example: <code>name@bank</code>).",
+                    parse_mode="HTML",
+                )
+                return
+            updated_upi = set_active_upi_id(raw_text)
+            clear_pending_states(context)
+            await update.message.reply_text(
+                "✅ <b>UPI ID Updated Successfully</b>\n\n"
+                f"🏦 <b>New Active UPI ID:</b> <code>{html.escape(updated_upi)}</code>\n\n"
+                "All new wallet top-up QR codes will use this UPI ID.",
+                reply_markup=build_admin_keyboard(),
+                parse_mode="HTML",
+            )
+            return
+
         if st == "proxy_add":
             lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
             current = get_proxy_pool()
@@ -1479,6 +1655,97 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             return
         clear_pending_states(context)
         await send_upi_qr(update, context, amount)
+        return
+
+    # User awaiting 12-digit UTR submission for wallet top-up (duplicate-protected + full admin details)
+    txid = str(context.user_data.get("awaiting_utr_txid") or "").strip()
+    if txid:
+        utr = re.sub(r"\s+", "", raw_text)
+        if not UTR_RE.fullmatch(utr):
+            await update.message.reply_text(
+                "❌ <b>Invalid UTR Number</b>\n\n"
+                "Please enter a valid <b>12-digit numeric UTR/Reference number</b>.",
+                parse_mode="HTML",
+            )
+            return
+
+        # Check duplicate UTR globally
+        existing_utr = fb_ref(f"used_utrs/{utr}").get()
+        if isinstance(existing_utr, dict) and existing_utr.get("txid"):
+            await update.message.reply_text(
+                "⚠️ <b>Duplicate UTR Detected</b>\n\n"
+                f"UTR <code>{html.escape(utr)}</code> has already been submitted for transaction "
+                f"<code>{html.escape(str(existing_utr.get('txid')))}</code> "
+                f"(status: <b>{html.escape(str(existing_utr.get('status', 'used')))}</b>).\n\n"
+                "Please check your payment receipt and enter a unique UTR.",
+                parse_mode="HTML",
+            )
+            return
+
+        dep_ref = fb_ref(f"wallet_deposits/{txid}")
+        dep = dep_ref.get() or {}
+        if not dep or str(dep.get("status") or "") != "pending":
+            clear_pending_states(context)
+            await update.message.reply_text(
+                "⚠️ <b>Session Expired or Closed</b>\n\n"
+                "Please start a new wallet top-up from <b>💰 Wallet</b>.",
+                parse_mode="HTML",
+            )
+            return
+
+        now_ist = datetime.now(IST).strftime("%d/%m/%Y %I:%M %p IST")
+        dep_ref.update({
+            "utr": utr,
+            "status": "utr_submitted",
+            "utr_submitted_at": now_ist,
+        })
+        fb_ref(f"used_utrs/{utr}").set({
+            "utr": utr,
+            "txid": txid,
+            "user_id": user.id,
+            "amount": float(dep.get("amount", 0.0)),
+            "status": "utr_submitted",
+            "submitted_at": now_ist,
+        })
+        context.user_data.pop("awaiting_utr_txid", None)
+
+        amount = round(float(dep.get("amount", 0.0)), 2)
+        upi_id = str(dep.get("upi_id") or get_active_upi_id())
+        await update.message.reply_text(
+            "⏳ <b>UTR Submitted for Verification</b>\n\n"
+            f"🔖 <b>Txn ID:</b> <code>{html.escape(txid)}</code>\n"
+            f"🧾 <b>UTR:</b> <code>{html.escape(utr)}</code>\n"
+            f"💰 <b>Amount:</b> <b>₹{amount:.2f}</b>\n"
+            f"🏦 <b>UPI ID:</b> <code>{html.escape(upi_id)}</code>\n\n"
+            "Your balance will be credited as soon as the admin approves your payment.",
+            parse_mode="HTML",
+        )
+
+        # Send full details to Admin with Accept / Reject buttons
+        uname = f"@{user.username}" if user.username else "No username"
+        admin_text = (
+            "💳 <b>New Deposit Verification Request</b>\n\n"
+            f"👤 <b>User:</b> {html.escape(user.first_name or 'User')} ({html.escape(uname)})\n"
+            f"🆔 <b>User ID:</b> <code>{user.id}</code>\n"
+            f"🔖 <b>Txn ID:</b> <code>{html.escape(txid)}</code>\n"
+            f"📦 <b>Order ID:</b> <code>{html.escape(str(dep.get('order_id', '-')))}</code>\n"
+            f"💰 <b>Amount:</b> <b>₹{amount:.2f}</b>\n"
+            f"🏦 <b>UPI ID Used:</b> <code>{html.escape(upi_id)}</code>\n"
+            f"🧾 <b>UTR Number:</b> <code>{html.escape(utr)}</code>\n"
+            f"🕒 <b>Submitted At:</b> {now_ist}"
+        )
+        admin_kb = InlineKeyboardMarkup([
+            [
+                styled_inline_btn(f"✅ Accept ₹{amount:.2f}", "success", callback_data=f"dep_approve:{txid}"),
+                styled_inline_btn("❌ Reject", "danger", callback_data=f"dep_reject:{txid}"),
+            ]
+        ])
+        await context.bot.send_message(
+            chat_id=ADMIN_CHAT_ID,
+            text=admin_text,
+            reply_markup=admin_kb,
+            parse_mode="HTML",
+        )
         return
 
 
