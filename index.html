@@ -1,12 +1,12 @@
 <!DOCTYPE html>
 
 <html data-theme="light" lang="en">
-<head><script src="assets/js/backend_mock_adapter.js"></script>
+<head>
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" name="viewport"/>
-<meta content="#00A3FF" name="theme-color"/>
+<meta content="#38bdf8" name="theme-color"/>
 <link href="data:," rel="icon"/>
-<title>Swiggy Order Food</title>
+<title>GBX Swiggy Pro</title>
 <link href="https://fonts.googleapis.com" rel="preconnect"/>
 <link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
 <link href="assets/css/css2.css" rel="stylesheet"/>
@@ -14,7 +14,8 @@
 <!-- Leaflet (map) is loaded by app.js the first time the add-address map opens -->
 <script src="assets/js/telegram-web-app.js"></script>
 <link href="assets/css/style.css" rel="stylesheet"/>
-<link href="manifest.json" rel="manifest"/></head>
+<link href="manifest.json" rel="manifest"/>
+</head>
 <body>
 <!-- Top Toast Notification Banner with Timeline Bar -->
 <div class="timeline-toast-banner" id="topToastNotification">
@@ -22,7 +23,7 @@
 <div class="timeline-toast-icon-box" id="topToastIconBox">
 <i class="fa-solid fa-circle-check" id="topToastIcon"></i>
 </div>
-<span class="timeline-toast-msg" id="topToastMsg">Welcome to Swiggy Order Food</span>
+<span class="timeline-toast-msg" id="topToastMsg">Welcome to GBX Swiggy Pro</span>
 </div>
 <div class="timeline-toast-progress" id="topToastProgress"></div>
 </div>
@@ -33,7 +34,7 @@
 <h2>GBX Swiggy <span class="pro-inline-tag">PRO</span></h2>
 <p>Enter your access key from the Telegram bot to continue.</p>
 <div class="field-box"><i class="fa-solid fa-key field-icon"></i>
-<input autocomplete="off" id="authKeyInput" maxlength="18" onkeydown="if(event.key==='Enter')submitAuthKey()" placeholder="SWG-XXXX-XXXX-XXXX" style="text-transform:uppercase;" type="text"/>
+<input autocomplete="off" id="authKeyInput" maxlength="22" onkeydown="if(event.key==='Enter')submitAuthKey()" placeholder="GBX-SWG-XXXX-XXX" style="text-transform:uppercase;" type="text"/>
 </div>
 <div class="auth-gate-error" id="authGateError"></div>
 <button class="btn-glow-submit-wide" onclick="submitAuthKey()" style="margin-top:14px;">Login</button>
@@ -51,7 +52,7 @@
 <div class="app-loader-overlay" id="appLoader" style="display:flex;">
 <div class="loader-box">
 <div class="spinner-ring"></div>
-<div class="loader-msg">Swiggy Order Food</div>
+<div class="loader-msg">GBX Swiggy Pro</div>
 </div>
 </div>
 <div id="app">
@@ -98,7 +99,6 @@
 <main class="app-body">
 <!-- ══ TAB 1: ACCOUNTS & AUTH ══════════════════════ -->
 <section class="tab-view active" id="view-home">
-<!-- Buy new accounts: opens our store bot -->
 <!-- Add Account Card -->
 <div class="card" id="loginCard">
 <!-- Header with Add Account + Toggle -->
@@ -685,5 +685,6 @@
 <script src="assets/js/search.js"></script>
 <script src="assets/js/cart.js"></script>
 <script src="assets/js/bulk.js"></script>
-<script>if ('serviceWorker' in navigator) { window.addEventListener('load', () => navigator.serviceWorker.register('./sw.js').catch(() => {})); }</script></body>
+<script>if ('serviceWorker' in navigator) { window.addEventListener('load', () => navigator.serviceWorker.register('./sw.js').catch(() => {})); }</script>
+</body>
 </html>
