@@ -28,13 +28,18 @@ const SWIGGY_BASES = {
   pos: 'https://pos.swiggy.com'
 };
 
-// Optional proxy agents (if installed in node_modules)
+const LATE_NIGHT_OFFER_PAGE = 'https://events.swiggy.com/pick-your-late-night-offer?utm_source=app&utm_medium=share';
+const LATE_NIGHT_NOTIFY_URL = 'https://events.swiggy.com/api/notify';
+const EVENT_UA =
+  'Mozilla/5.0 (Linux; Android 16; CPH2585 Build/TP1A.220905.001; wv) ' +
+  'AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 ' +
+  'Chrome/153.0.8010.36 Mobile Safari/537.36';
+
 let HttpsProxyAgent = null;
 let SocksProxyAgent = null;
 try { ({ HttpsProxyAgent } = require('https-proxy-agent')); } catch {}
 try { ({ SocksProxyAgent } = require('socks-proxy-agent')); } catch {}
 
-// Optional QR library (fallback to SVG if not installed)
 let QRCodeLib = null;
 try { QRCodeLib = require('qrcode'); } catch {}
 
@@ -372,6 +377,140 @@ async function getWalletBalance(uid) {
   if (Number.isFinite(wBal)) return Number(wBal.toFixed(2));
   const uBal = uSnap && uSnap.exists ? Number(uSnap.data().balance) : NaN;
   return Number.isFinite(uBal) ? Number(uBal.toFixed(2)) : 0;
+}
+
+// ─── LATE-NIGHT OFFER CAMPAIGN & CLAIM ENGINE ───
+let _nightCampaignCache = { campaign: '', expiresAt: 0 };
+
+async function resolveLateNightCampaign() {
+  if (_nightCampaignCache.campaign && Date.now() < _nightCampaignCache.expiresAt) {
+    return _nightCampaignCache.campaign;
+  }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 15000);
+  try {
+    const resp = await fetch(LATE_NIGHT_OFFER_PAGE, {
+      headers: { 'User-Agent': EVENT_UA, Accept: 'text/html' },
+      signal: ctrl.signal
+    });
+    if (!resp.ok) throw new Error(`page HTTP ${resp.status}`);
+    const htmlText = await resp.text();
+    const match = htmlText.match(/<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/i);
+    if (!match) throw new Error('__NEXT_DATA__ missing');
+    const nd = JSON.parse(match[1]);
+
+    let prefix = '';
+    let boundaries = [];
+    const walk = (obj) => {
+      if (!obj || typeof obj !== 'object') return;
+      if (Array.isArray(obj)) {
+        obj.forEach(walk);
+        return;
+      }
+      if (obj.notifyCampaignIdPrefix && !prefix) {
+        prefix = String(obj.notifyCampaignIdPrefix);
+        boundaries = Array.isArray(obj.dayBoundaries) ? obj.dayBoundaries : [];
+      }
+      Object.values(obj).forEach(walk);
+    };
+    walk(nd);
+
+    const serverTime = nd?.props?.pageProps?.serverCurrentTime;
+    if (!prefix || !serverTime) throw new Error('campaign metadata missing');
+
+    const nowMs = Date.parse(String(serverTime));
+    let day = 0;
+    for (const b of boundaries) {
+      const sMs = Date.parse(String(b?.startTime || ''));
+      const eMs = Date.parse(String(b?.endTime || ''));
+      if (Number.isFinite(sMs) && Number.isFinite(eMs) && nowMs >= sMs && nowMs < eMs) {
+        day = Number(b?.day || 0);
+        break;
+      }
+    }
+    if (!day) throw new Error('outside day boundaries');
+
+    const campaign = `${prefix}${day}`;
+    _nightCampaignCache = { campaign, expiresAt: Date.now() + 5 * 60 * 1000 };
+    return campaign;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function claimLateNightForSession(ownerKey, mobile, slot = 1) {
+  const cleanMobile = String(mobile || '').replace(/\D/g, '').slice(-10);
+  const doc = await getSessionDoc(ownerKey, cleanMobile);
+  if (!doc || !doc.tid) {
+    return { mobile: cleanMobile, success: false, error: 'Session missing or tid not found' };
+  }
+
+  let campaign = '';
+  try {
+    campaign = await resolveLateNightCampaign();
+  } catch (err) {
+    return { mobile: cleanMobile, success: false, error: `Campaign error: ${err?.message || err}` };
+  }
+
+  const deviceId = String(doc.deviceId || doc.device_id || '');
+  const headers = {
+    Host: 'events.swiggy.com',
+    Accept: 'application/json, text/plain, */*',
+    'Content-Type': 'application/json',
+    Origin: 'https://events.swiggy.com',
+    Referer: LATE_NIGHT_OFFER_PAGE,
+    token: String(doc.token || doc.tid || ''),
+    tid: String(doc.tid || ''),
+    'User-Agent': EVENT_UA,
+    'x-requested-with': 'in.swiggy.android'
+  };
+  if (doc.sid) headers.sid = String(doc.sid);
+  if (deviceId) {
+    headers.deviceid = deviceId;
+    headers.swuid = deviceId;
+  }
+
+  const pool = await getProxyPool();
+  const pinnedProxy = pickProxyForSeed(pool, cleanMobile);
+  const agent = makeProxyAgent(pinnedProxy);
+
+  const checkResp = await fetch(`${LATE_NIGHT_NOTIFY_URL}?campaign=${encodeURIComponent(campaign)}`, {
+    headers,
+    ...(agent ? { agent } : {})
+  }).catch(() => null);
+  if (checkResp && checkResp.ok) {
+    const checkJson = await checkResp.json().catch(() => ({}));
+    if (checkJson?.shouldNotify === true && checkJson?.value) {
+      await db.collection('offer_claims').add({
+        ownerKey, mobile: cleanMobile, offer: 'night', status: 'already', campaign, createdAt: new Date().toISOString()
+      }).catch(() => {});
+      return { mobile: cleanMobile, success: true, status: 'already', message: 'Already voted' };
+    }
+  }
+
+  const voteResp = await fetch(LATE_NIGHT_NOTIFY_URL, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ campaign, value: Number(slot) || 1, note: '' }),
+    ...(agent ? { agent } : {})
+  });
+  const voteJson = await voteResp.json().catch(() => ({}));
+  const msg = String(voteJson?.status_message || voteJson?.message || `HTTP ${voteResp.status}`);
+  const ok =
+    voteResp.ok &&
+    (voteJson?.success === true ||
+      voteJson?.status_code === 0 ||
+      voteJson?.status_code === 1 ||
+      /success|subscribed|notify/i.test(msg));
+
+  if (!ok) {
+    return { mobile: cleanMobile, success: false, error: `rejected: ${msg}` };
+  }
+
+  await db.collection('offer_claims').add({
+    ownerKey, mobile: cleanMobile, offer: 'night', status: 'claimed', campaign, createdAt: new Date().toISOString()
+  }).catch(() => {});
+  return { mobile: cleanMobile, success: true, status: 'claimed', message: 'Claimed for tonight' };
 }
 
 // ─── STATIC / MINI WEB SERVING ───
@@ -1062,6 +1201,27 @@ app.get('/api/offers/claimed', async (req, res) => {
   const offer = String(req.query.offer || '');
   const snap = await db.collection('offer_claims').where('ownerKey', '==', ownerKey).where('offer', '==', offer).get().catch(() => ({ docs: [] }));
   res.json({ success: true, mobiles: snap.docs.map(d => String(d.data().mobile)) });
+});
+
+// ─── TOOLS (NIGHT ENABLED; BREAKFAST & XMAS OFF) ───
+app.post('/api/tools/night_claim', async (req, res) => {
+  const ownerKey = await resolveOwnerKey(req);
+  const mobiles = Array.isArray(req.body?.mobiles) ? req.body.mobiles : [];
+  const slot = Number(req.body?.slot || 1);
+  const results = await Promise.all(mobiles.map(m => claimLateNightForSession(ownerKey, m, slot)));
+  res.json({ success: true, results });
+});
+
+app.post('/api/tools/batch', async (req, res) => {
+  const action = String(req.body?.action || '').toLowerCase();
+  if (action !== 'night') {
+    return res.status(503).json({ success: false, disabled: true, error: `${action || 'Tool'} is currently OFF.` });
+  }
+  const ownerKey = await resolveOwnerKey(req);
+  const mobiles = Array.isArray(req.body?.mobiles) ? req.body.mobiles : [];
+  const slot = Number(req.body?.slot || 1);
+  const results = await Promise.all(mobiles.map(m => claimLateNightForSession(ownerKey, m, slot)));
+  res.json({ success: true, results });
 });
 
 app.all('/api/tools/*', (req, res) => {
