@@ -1,3 +1,4 @@
+window.__gbxCartLoaded = true;
 /**
  * Swiggy Order Food — Cart tab
  * Shows the restaurant cart built in Search (sr.cart in search.js): items, delivery spot,
