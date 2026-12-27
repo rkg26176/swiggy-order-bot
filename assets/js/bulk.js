@@ -1,3 +1,4 @@
+window.__gbxBulkLoaded = true;
 /**
  * GBX Swiggy Pro — Bulk tab (Tools): Bulk Order, up to 10 UPI orders at once.
  *
