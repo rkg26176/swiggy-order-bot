@@ -2841,11 +2841,11 @@ const TL_CHOICES = {
 
 const TL_OFFERS = [
     { key: 'xmas', action: 'xmas', title: 'Claim Xmas coupon', amount: 150, amtText: '150 off', amtSub: 'coupon', icon: 'fa-tree', tone: 'xmas',
-      desc: 'claim 150 off coupon', note: 'Claim anytime to use on any restaurant', opens: '', anim: 'pulse' },   // no until: always open, so the pill shows the note
+      desc: 'Currently OFF', note: 'Disabled for now', opens: '', anim: 'pulse', closed: true },
     { key: 'night', action: 'night', title: 'Night Offer', amount: 50, icon: 'fa-moon', tone: 'night',
-      desc: 'Use today at 9:00 PM', from: [11, 0], until: [18, 30], note: 'Claim before 6:30 PM', opens: '11:00 AM', anim: 'rock' },
+      desc: 'Bulk claim for tonight (9:00 PM)', from: [0, 0], until: [23, 59], note: 'Active · Bulk claim enabled', opens: '12:00 AM', anim: 'rock' },
     { key: 'breakfast', action: 'breakfast', title: 'Breakfast Offer', amount: 50, icon: 'fa-sun', tone: 'bf',
-      desc: 'Use tomorrow at 8:00 AM', from: [11, 0], until: [2, 0], note: 'Claim before 2:00 AM', opens: '11:00 AM', anim: 'spin' },   // until < from: window runs past midnight
+      desc: 'Currently OFF', note: 'Disabled for now', opens: '', anim: 'spin', closed: true },
 ];
 
 const tl = { offer: null, picked: new Set(), filter: 'all', q: '', results: {}, running: false, timer: null, value: 1, pickOpen: false, claimed: new Set() };
@@ -3056,7 +3056,8 @@ async function tlClaim() {
     const claimChunk = async (chunk) => {
         let d = null;
         try {
-            d = await (await fetch(diya ? '/api/tools/diya' : '/api/tools/batch', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+            const toolEndpoint = tl.offer.action === 'night' ? '/api/tools/night_claim' : (diya ? '/api/tools/diya' : '/api/tools/batch');
+            d = await (await fetch(toolEndpoint, { method: 'POST', headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ action: tl.offer.action, mobiles: chunk, slot: tl.value }) })).json();
         } catch (e) { /* offline */ }
         const got = {};
