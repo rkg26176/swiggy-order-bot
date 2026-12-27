@@ -191,7 +191,7 @@ function srAccountChanged(mobile) {
     window.switchTab = function (tabId, ...rest) {
         orig(tabId, ...rest);
         if (tabId === 'search') srOnShow();
-        if (tabId !== 'search') srEl('srCartBar') && (srEl('srCartBar').style.display = 'none');
+        if (tabId !== 'search') if (srEl('srCartBar')) srEl('srCartBar').style.display = 'none';
         else srUpdateCartBar();
     };
     document.addEventListener('DOMContentLoaded', () => { srRenderLoc(); if (state.activeTab === 'search') srOnShow(); });
