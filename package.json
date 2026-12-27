@@ -8,6 +8,9 @@
   },
   "dependencies": {
     "express": "^4.21.2",
-    "firebase-admin": "^13.0.1"
+    "firebase-admin": "^13.0.1",
+    "https-proxy-agent": "^7.0.5",
+    "socks-proxy-agent": "^8.0.4",
+    "qrcode": "^1.5.4"
   }
 }
