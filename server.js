@@ -6,6 +6,13 @@ const { admin, db } = require(
   fs.existsSync(path.join(__dirname, 'firebase_init.js')) ? './firebase_init' : './firebase-init'
 );
 
+process.on('uncaughtException', (err) => {
+  console.error('[FATAL] uncaughtException:', err);
+});
+process.on('unhandledRejection', (err) => {
+  console.error('[FATAL] unhandledRejection:', err);
+});
+
 const app = express();
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '2mb' }));
@@ -34,11 +41,6 @@ const EVENT_UA =
   'Mozilla/5.0 (Linux; Android 16; CPH2585 Build/TP1A.220905.001; wv) ' +
   'AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 ' +
   'Chrome/153.0.8010.36 Mobile Safari/537.36';
-
-let HttpsProxyAgent = null;
-let SocksProxyAgent = null;
-try { ({ HttpsProxyAgent } = require('https-proxy-agent')); } catch {}
-try { ({ SocksProxyAgent } = require('socks-proxy-agent')); } catch {}
 
 let QRCodeLib = null;
 try { QRCodeLib = require('qrcode'); } catch {}
@@ -246,7 +248,7 @@ async function resolveOwnerKey(req) {
   return rawKey;
 }
 
-// ─── PROXY POOL (READ FROM FIRESTORE config/proxies — MANAGED BY bot.py /admin) ───
+// ─── PROXY POOL (READ FROM FIRESTORE config/proxies) ───
 function normalizeProxyLine(line) {
   const raw = String(line || '').trim().replace(/^[`"'"]|[`"'"]$/g, '').trim();
   if (!raw) return '';
@@ -275,27 +277,17 @@ function pickProxyForSeed(pool, seed) {
   return pool[digest[0] % pool.length];
 }
 
-function makeProxyAgent(proxyUrl) {
-  if (!proxyUrl) return undefined;
-  const low = proxyUrl.toLowerCase();
-  if (low.startsWith('socks') && SocksProxyAgent) return new SocksProxyAgent(proxyUrl);
-  if (HttpsProxyAgent) return new HttpsProxyAgent(proxyUrl);
-  return undefined;
-}
-
 async function swiggyForward(url, { method = 'GET', headers = {}, body = null, seed = 'guest', timeoutMs = 20000 } = {}) {
   const pool = await getProxyPool();
   const pinnedProxy = pickProxyForSeed(pool, seed);
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const agent = makeProxyAgent(pinnedProxy);
     const resp = await fetch(url, {
       method,
       headers,
       body: body ? JSON.stringify(body) : undefined,
-      signal: ctrl.signal,
-      ...(agent ? { agent } : {})
+      signal: ctrl.signal
     });
     const text = await resp.text();
     let data = {};
@@ -471,16 +463,11 @@ async function claimLateNightForSession(ownerKey, mobile, slot = 1) {
     headers.swuid = deviceId;
   }
 
-  const pool = await getProxyPool();
-  const pinnedProxy = pickProxyForSeed(pool, cleanMobile);
-  const agent = makeProxyAgent(pinnedProxy);
-
   const checkCtrl = new AbortController();
   const checkTimer = setTimeout(() => checkCtrl.abort(), 12000);
   const checkResp = await fetch(`${LATE_NIGHT_NOTIFY_URL}?campaign=${encodeURIComponent(campaign)}`, {
     headers,
-    signal: checkCtrl.signal,
-    ...(agent ? { agent } : {})
+    signal: checkCtrl.signal
   }).catch(() => null).finally(() => clearTimeout(checkTimer));
   if (checkResp && checkResp.ok) {
     const checkJson = await checkResp.json().catch(() => ({}));
@@ -500,8 +487,7 @@ async function claimLateNightForSession(ownerKey, mobile, slot = 1) {
       method: 'POST',
       headers,
       body: JSON.stringify({ campaign, value: Number(slot) || 1, note: '' }),
-      signal: voteCtrl.signal,
-      ...(agent ? { agent } : {})
+      signal: voteCtrl.signal
     });
   } catch (err) {
     return { mobile: cleanMobile, success: false, error: `network: ${err?.message || err}` };
@@ -532,7 +518,7 @@ app.use('/assets', express.static(path.join(__dirname, 'assets')));
 app.get('/', (req, res) => {
   const idx = path.join(__dirname, 'index.html');
   if (fs.existsSync(idx)) return res.sendFile(idx);
-  res.json({ ok: true, service: 'GBX Swiggy Pro Mini Web Server' });
+  res.type('html').send('<!doctype html><html><body><h3>GBX Swiggy Pro Mini Web</h3><p>index.html missing.</p></body></html>');
 });
 app.get('/index.html', (req, res) => {
   const idx = path.join(__dirname, 'index.html');
@@ -550,7 +536,7 @@ app.get('/sw.js', (req, res) => {
   res.status(404).end();
 });
 app.get('/health', async (req, res) => {
-  const pool = await getProxyPool();
+  const pool = await getProxyPool().catch(() => []);
   res.json({ ok: true, service: 'gbx-swiggy-pro-web', proxies: pool.length, ts: Date.now() });
 });
 
@@ -1256,6 +1242,6 @@ app.all('/api/*', async (req, res) => {
   res.json({ success: true, note: 'Firestore Mini Web backend active.' });
 });
 
-app.listen(PORT, () => {
-  console.log(`GBX Swiggy Pro Mini Web server listening on port ${PORT}`);
+app.listen(PORT, '0.0.0.0', () => {
+  console.log(`GBX Swiggy Pro Mini Web server listening on 0.0.0.0:${PORT}`);
 });
