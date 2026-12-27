@@ -44,10 +44,10 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 # ─── CONFIG (FORCE-SUBSCRIBE, ADMIN, WALLET & MINI WEB) ───
-ADMIN_CHAT_ID = 8053042225
-BUY_ACCOUNT_BOT = "@gbx_cpn_bot"
-SUPPORT_BOT_URL = "https://t.me/gbx_support_bot"
-MERCHANT_NAME = "Merchant"
+ADMIN_CHAT_ID = int(os.environ.get("ADMIN_CHAT_ID", "8053042225"))
+BUY_ACCOUNT_BOT = os.environ.get("BUY_ACCOUNT_BOT", "@gbx_cpn_bot").strip()
+SUPPORT_BOT_URL = os.environ.get("SUPPORT_BOT_URL", "https://t.me/gbx_support_bot").strip()
+MERCHANT_NAME = os.environ.get("MERCHANT_NAME", "Merchant").strip()
 DEFAULT_MINI_WEB_URL = "https://swiggy-order-bot-production.up.railway.app/"
 MINI_WEB_URL = os.environ.get("MINI_WEB_URL", "").strip()
 FIREBASE_PROJECT_ID = os.environ.get("FIREBASE_PROJECT_ID", "gbxswiggyorderbot").strip()
@@ -98,6 +98,7 @@ def clear_pending_states(context: ContextTypes.DEFAULT_TYPE, keep_admin: bool = 
         "awaiting_wallet_amount",
         "awaiting_bulk_login",
         "coupon_draft_amount",
+        "awaiting_utr_txid",
     ):
         context.user_data.pop(k, None)
     if not keep_admin:
@@ -136,7 +137,7 @@ except Exception:
     _FIREBASE_ADMIN_READY = False
 
 
-# ─── PROXY PINNING (PRESERVED) ───
+# ─── PROXY POOL & PINNING ───
 _proxy_i: int = 0
 _proxy_ctx: contextvars.ContextVar[str] = contextvars.ContextVar("swiggy_proxy", default="")
 _proxy_pool_ctx: contextvars.ContextVar[List[str]] = contextvars.ContextVar("swiggy_proxy_pool", default=[])
@@ -213,6 +214,32 @@ class ProxyPinScope:
             _proxy_ctx.reset(self._pin_tok)
         if self._pool_tok is not None:
             _proxy_pool_ctx.reset(self._pool_tok)
+
+
+def get_proxy_pool() -> List[str]:
+    doc = fb_ref("config/proxies").get()
+    if isinstance(doc, dict) and isinstance(doc.get("list"), list):
+        return [p for p in (_normalize_proxy(x) for x in doc["list"]) if p]
+    if isinstance(doc, list):
+        return [p for p in (_normalize_proxy(x) for x in doc) if p]
+    return []
+
+
+def save_proxy_pool(proxy_list: List[str]) -> List[str]:
+    seen: set[str] = set()
+    clean: List[str] = []
+    for raw in proxy_list:
+        norm = _normalize_proxy(raw)
+        if norm and norm not in seen:
+            seen.add(norm)
+            clean.append(norm)
+    fb_ref("config/proxies").set({
+        "list": clean,
+        "count": len(clean),
+        "updatedBy": ADMIN_CHAT_ID,
+        "updatedAt": datetime.now(timezone.utc).isoformat(),
+    })
+    return clean
 
 
 # ─── JSON / SESSION EXTRACTION & PARSING ───
@@ -484,9 +511,9 @@ def extract_json_sessions_from_upload(filename: str, data: bytes) -> list[dict[s
     return sessions
 
 
-# ─── STORAGE LAYER (RTDB IF CONFIGURED + FIRESTORE REST FALLBACK) ───
+# ─── STORAGE LAYER (RTDB + FIRESTORE REST FALLBACK) ───
 _MEM_STORE: dict[str, Any] = {
-    "config": {"upi_id": "merchant@upi", "order_fee": 0.0},
+    "config": {"upi_id": "merchant@upi", "order_fee": 0.0, "proxies": {"list": [], "count": 0}},
     "bot_promo_coupons": {},
     "wallet_deposits": {},
     "used_utrs": {},
@@ -609,7 +636,12 @@ class StoreNode:
         if FIREBASE_DB_URL:
             try:
                 data = json.dumps(value).encode("utf-8")
-                req = urlrequest.Request(_rtdb_url(self.path), data=data, method="PUT", headers={"Content-Type": "application/json"})
+                req = urlrequest.Request(
+                    _rtdb_url(self.path),
+                    data=data,
+                    method="PUT",
+                    headers={"Content-Type": "application/json"},
+                )
                 urlrequest.urlopen(req, timeout=6)
                 return
             except Exception:
@@ -618,7 +650,12 @@ class StoreNode:
             col, doc_id = parts
             try:
                 data = json.dumps({"fields": _to_fs_fields(value)}).encode("utf-8")
-                req = urlrequest.Request(_firestore_doc_url(col, doc_id), data=data, method="PATCH", headers={"Content-Type": "application/json"})
+                req = urlrequest.Request(
+                    _firestore_doc_url(col, doc_id),
+                    data=data,
+                    method="PATCH",
+                    headers={"Content-Type": "application/json"},
+                )
                 urlrequest.urlopen(req, timeout=6)
             except Exception:
                 pass
@@ -666,20 +703,30 @@ def list_all_user_ids() -> list[str]:
 # ─── WALLET, QR, ACCESS KEY & COUPON HELPERS ───
 def get_active_upi_id() -> str:
     val = fb_ref("config/upi_id").get()
-    return val.strip() if isinstance(val, str) and val.strip() else "merchant@upi"
+    if isinstance(val, str) and val.strip():
+        return val.strip()
+    doc = fb_ref("config/upi").get()
+    if isinstance(doc, dict) and str(doc.get("upi_id") or "").strip():
+        return str(doc["upi_id"]).strip()
+    return "merchant@upi"
 
 
 def get_order_fee() -> float:
-    val = fb_ref("config/order_fee").get()
+    doc = fb_ref("config/order_fee").get()
+    if isinstance(doc, dict):
+        try:
+            return round(float(doc.get("fee", 0.0)), 2)
+        except (TypeError, ValueError):
+            return 0.0
     try:
-        return round(float(val), 2)
+        return round(float(doc), 2)
     except (TypeError, ValueError):
         return 0.0
 
 
 def set_order_fee(fee: float) -> float:
     clean = round(float(fee), 2)
-    fb_ref("config/order_fee").set(clean)
+    fb_ref("config/order_fee").set({"fee": clean, "updatedAt": datetime.now(timezone.utc).isoformat()})
     return clean
 
 
@@ -694,9 +741,9 @@ def get_or_create_user_access_key(user_id: int) -> str:
         part1 = "".join(secrets.choice(alphabet) for _ in range(4))
         part2 = "".join(secrets.choice(alphabet) for _ in range(3))
         key = f"GBX-SWG-{part1}-{part2}"
-        ref.update({"access_key": key, "user_id": int(user_id)})
-    fb_ref(f"access_keys/{key}").update({"key": key, "user_id": int(user_id), "active": True})
-    fb_ref(f"users/{user_id}").update({"access_key": key, "user_id": int(user_id)})
+        ref.update({"access_key": key, "user_id": int(user_id), "telegramUserId": str(user_id)})
+    fb_ref(f"access_keys/{key}").update({"key": key, "user_id": int(user_id), "telegramUserId": str(user_id), "ownerKey": f"tg_{user_id}", "active": True})
+    fb_ref(f"users/{user_id}").update({"access_key": key, "user_id": int(user_id), "telegramUserId": str(user_id), "ownerKey": f"tg_{user_id}"})
     return key
 
 
@@ -770,7 +817,8 @@ def redeem_bot_promo_coupon(user_id: int, raw_code: str) -> dict[str, Any]:
     new_avail = round(prev_avail + amount, 2)
     ref_bal = float(user.get("referral_earnings", 0.0))
     uref.update({"wallet_balance": new_avail, "user_id": int(user_id)})
-    fb_ref(f"bot_users/{user_id}").update({"user_id": int(user_id), "wallet_balance": new_avail})
+    fb_ref(f"bot_users/{user_id}").update({"user_id": int(user_id), "wallet_balance": new_avail, "balance": new_avail})
+    fb_ref(f"wallets/{user_id}").update({"balance": new_avail})
     return {
         "ok": True,
         "code": clean_code,
@@ -786,7 +834,8 @@ def redeem_bot_promo_coupon(user_id: int, raw_code: str) -> dict[str, Any]:
 def get_user_stats(user_id: int) -> dict[str, Any]:
     u = fb_ref(f"users/{user_id}").get() or {}
     b = fb_ref(f"bot_users/{user_id}").get() or {}
-    wallet_bal = round(float(u.get("wallet_balance", 0.0)), 2)
+    w = fb_ref(f"wallets/{user_id}").get() or {}
+    wallet_bal = round(float(w.get("balance", u.get("wallet_balance", b.get("balance", 0.0)))), 2)
     ref_earn = round(float(u.get("referral_earnings", 0.0)), 2)
     total_bal = round(wallet_bal + ref_earn, 2)
     raw_sessions = b.get("sessions_json") or u.get("sessions_json") or "[]"
@@ -836,7 +885,7 @@ def create_payment_session(
 def validate_custom_wallet_amount(raw_text: str) -> tuple[bool, float, str]:
     cleaned_amt = raw_text.strip().replace("₹", "").replace(",", "").strip()
     if not re.fullmatch(r"\d+(\.\d{1,2})?", cleaned_amt):
-        return False, 0.0, "Invalid amount format."
+        return False, 0.0, "Invalid amount format. Enter a valid number."
     amount = round(float(cleaned_amt), 2)
     if not math.isfinite(amount) or amount < MIN_WALLET_TOPUP or amount > MAX_WALLET_TOPUP:
         return False, 0.0, f"Amount must be between ₹{MIN_WALLET_TOPUP:g} and ₹{MAX_WALLET_TOPUP:g}."
@@ -895,9 +944,46 @@ def build_admin_keyboard() -> InlineKeyboardMarkup:
         [
             [styled_inline_btn("📢 Broadcast", "primary", callback_data="admin_broadcast")],
             [styled_inline_btn("👥 User List", "success", callback_data="admin_user_list")],
+            [styled_inline_btn("🌐 Proxy Manager", "primary", callback_data="admin_proxy_menu")],
             [styled_inline_btn("💸 Change Order Fee", "primary", callback_data="admin_change_fee")],
             [styled_inline_btn("🎟️ Create Coupon for Bot", "danger", callback_data="admin_create_coupon")],
         ]
+    )
+
+
+def build_proxy_menu_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                styled_inline_btn("➕ Add Proxy", "success", callback_data="admin_proxy_add"),
+                styled_inline_btn("🗑️ Remove Proxy", "danger", callback_data="admin_proxy_remove"),
+            ],
+            [styled_inline_btn("⬅️ Back to Admin", "primary", callback_data="admin_back")],
+        ]
+    )
+
+
+def format_admin_menu_text() -> str:
+    pool = get_proxy_pool()
+    return (
+        "🛡️ <b>Admin Control Panel</b>\n\n"
+        f"💸 <b>Current Order Fee:</b> <b>₹{get_order_fee():.2f}</b>\n\n"
+        f"🌐 <b>Saved Proxies:</b> <b>{len(pool)}</b>\n\n"
+        "⚙️ <b>Select an administrative action below:</b>"
+    )
+
+
+def format_proxy_menu_text() -> str:
+    pool = get_proxy_pool()
+    if pool:
+        preview = "\n".join(f"{i + 1}. <code>{html.escape(p)}</code>" for i, p in enumerate(pool[:25]))
+    else:
+        preview = "<i>No proxies are currently saved in Firebase.</i>"
+    return (
+        "🌐 <b>Proxy Manager</b>\n\n"
+        f"📦 <b>Total Active Proxies:</b> <b>{len(pool)}</b>\n\n"
+        f"{preview}\n\n"
+        "Choose an option below to add or remove proxies:"
     )
 
 
@@ -905,7 +991,7 @@ def format_welcome_message(user_id: int) -> str:
     st = get_user_stats(user_id)
     return (
         "🚀 <b>Welcome to GBX Swiggy Pro Bot</b>\n\n"
-        "📱 <b>You can use mini web for orders.</b>\n\n"
+        "📱 <b>You can use the mini web app for orders.</b>\n\n"
         f"🟢 <b>Status:</b> <b>{html.escape(st['status'])}</b>\n\n"
         f"👤 <b>Total Accounts:</b> <b>{st['accounts_count']}</b>\n\n"
         f"📦 <b>Total Orders:</b> <b>{st['orders_count']}</b>\n\n"
@@ -934,13 +1020,14 @@ async def send_upi_qr(update: Update, context: ContextTypes.DEFAULT_TYPE, amount
     txid = session["txid"]
     upi_id = get_active_upi_id()
     qr_bio, upi_url = generate_upi_qr(amount, order_note=txid, upi_id=upi_id)
+    context.user_data["awaiting_utr_txid"] = txid
     caption = (
         "🧾 <b>Wallet Top-Up QR</b>\n\n"
         f"🔖 <b>Txn ID:</b> <code>{html.escape(txid)}</code>\n\n"
         f"💰 <b>Amount:</b> <b>₹{amount:.2f}</b>\n\n"
         f"🏦 <b>UPI ID:</b> <code>{html.escape(upi_id)}</code>\n\n"
         f"🔗 <b>UPI Link:</b> <code>{html.escape(upi_url)}</code>\n\n"
-        "📲 <b>Complete payment and send your UTR/Ref number to verify.</b>"
+        "📲 <b>Complete the payment and reply with your 12-digit UTR/Reference number for verification.</b>"
     )
     if update.callback_query and update.callback_query.message:
         try:
@@ -960,7 +1047,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if unjoined:
         await update.message.reply_text(
             "🔐 <b>Access Verification Required</b>\n\n"
-            "📢 <b>Please join all required channels/groups below to continue:</b>",
+            "📢 <b>Please join all required channels and groups below to continue:</b>",
             reply_markup=build_force_sub_keyboard(unjoined),
             parse_mode="HTML",
         )
@@ -985,7 +1072,7 @@ async def key_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         "🔑 <b>Here Is Your Access Key</b>\n\n"
         f"🛡 <code>{html.escape(access_key)}</code>\n\n"
-        "📌 <b>Permanent key bound to your Telegram account.</b>",
+        "📌 <b>This permanent key is bound to your Telegram account.</b>",
         parse_mode="HTML",
     )
 
@@ -998,9 +1085,7 @@ async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not user or user.id != ADMIN_CHAT_ID:
         return
     await update.message.reply_text(
-        "🛡️ <b>Admin Control Panel</b>\n\n"
-        f"💸 <b>Current Order Fee:</b> <b>₹{get_order_fee():.2f}</b>\n\n"
-        "⚙️ <b>Select an administrative action below:</b>",
+        format_admin_menu_text(),
         reply_markup=build_admin_keyboard(),
         parse_mode="HTML",
     )
@@ -1016,12 +1101,12 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if data == "verify_subs":
         unjoined = await get_unjoined_channels(context.bot, user.id)
         if unjoined:
-            await query.answer("Sabhi channels/group join karna zaroori hai.", show_alert=True)
+            await query.answer("Please join all required channels and groups first.", show_alert=True)
             return
         clear_pending_states(context)
         fb_ref(f"bot_users/{user.id}").update({"user_id": user.id, "username": user.username or "", "verified": True})
         fb_ref(f"users/{user.id}").update({"user_id": user.id, "username": user.username or ""})
-        await query.answer("Verified!")
+        await query.answer("Verification successful!")
         await context.bot.send_message(
             chat_id=query.message.chat.id,
             text=format_welcome_message(user.id),
@@ -1066,16 +1151,77 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     if user.id != ADMIN_CHAT_ID:
-        await query.answer("Admin only.", show_alert=True)
+        await query.answer("Admin access required.", show_alert=True)
         return
 
     clear_pending_states(context)
-    if data == "admin_broadcast":
+    if data == "admin_back":
+        await query.answer()
+        try:
+            await query.edit_message_text(
+                format_admin_menu_text(),
+                reply_markup=build_admin_keyboard(),
+                parse_mode="HTML",
+            )
+        except TelegramError:
+            await query.message.reply_text(
+                format_admin_menu_text(),
+                reply_markup=build_admin_keyboard(),
+                parse_mode="HTML",
+            )
+    elif data == "admin_proxy_menu":
+        await query.answer()
+        try:
+            await query.edit_message_text(
+                format_proxy_menu_text(),
+                reply_markup=build_proxy_menu_keyboard(),
+                parse_mode="HTML",
+            )
+        except TelegramError:
+            await query.message.reply_text(
+                format_proxy_menu_text(),
+                reply_markup=build_proxy_menu_keyboard(),
+                parse_mode="HTML",
+            )
+    elif data == "admin_proxy_add":
+        context.user_data["admin_state"] = "proxy_add"
+        await query.answer()
+        await query.message.reply_text(
+            "➕ <b>Add Proxies</b>\n\n"
+            "Send one or more proxies (one per line).\n"
+            "Supported formats:\n"
+            "• <code>http://user:pass@ip:port</code>\n"
+            "• <code>ip:port:user:pass</code>\n"
+            "• <code>socks5://user:pass@ip:port</code>\n"
+            "• <code>ip:port</code>",
+            reply_markup=InlineKeyboardMarkup(
+                [[styled_inline_btn("⬅️ Back to Proxy Menu", "primary", callback_data="admin_proxy_menu")]]
+            ),
+            parse_mode="HTML",
+        )
+    elif data == "admin_proxy_remove":
+        context.user_data["admin_state"] = "proxy_remove"
+        pool = get_proxy_pool()
+        listing = "\n".join(f"{i + 1}. <code>{html.escape(p)}</code>" for i, p in enumerate(pool)) or "<i>Empty</i>"
+        await query.answer()
+        await query.message.reply_text(
+            "🗑️ <b>Remove Proxy</b>\n\n"
+            "Reply with:\n"
+            "• A proxy number (e.g. <code>1</code>)\n"
+            "• An exact proxy URL/line\n"
+            "• <code>ALL</code> to clear every saved proxy\n\n"
+            f"{listing}",
+            reply_markup=InlineKeyboardMarkup(
+                [[styled_inline_btn("⬅️ Back to Proxy Menu", "primary", callback_data="admin_proxy_menu")]]
+            ),
+            parse_mode="HTML",
+        )
+    elif data == "admin_broadcast":
         context.user_data["admin_state"] = "broadcast_msg"
         await query.answer()
         await query.message.reply_text(
             "📢 <b>Broadcast Message</b>\n\n"
-            "✍️ <b>Send the message you want to deliver to all users:</b>",
+            "✍️ <b>Send the message you want to deliver to all registered users:</b>",
             parse_mode="HTML",
         )
     elif data == "admin_user_list":
@@ -1091,7 +1237,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await query.answer()
         await query.message.reply_text(
             "💸 <b>Update Order Fee</b>\n\n"
-            "✍️ <b>Enter new per-order fee</b> (e.g. <code>5</code> or <code>12.50</code>):",
+            "✍️ <b>Enter the new per-order fee</b> (e.g. <code>5</code>, <code>12.50</code>, or <code>0</code>):",
             parse_mode="HTML",
         )
     elif data == "admin_create_coupon":
@@ -1162,7 +1308,7 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             kb = InlineKeyboardMarkup([[styled_inline_btn(MENU_TEXT_WEB, "primary", web_app=WebAppInfo(url=web_url))]])
             await update.message.reply_text(
                 "🚀 <b>GBX Swiggy Pro Mini Web</b>\n\n"
-                "📲 <b>Tap below to launch the Mini Web directly.</b>",
+                "📲 <b>Tap the button below to launch the Mini Web directly.</b>",
                 reply_markup=kb,
                 parse_mode="HTML",
             )
@@ -1205,6 +1351,40 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     # Admin multi-step states
     if user.id == ADMIN_CHAT_ID and context.user_data.get("admin_state"):
         st = context.user_data["admin_state"]
+
+        if st == "proxy_add":
+            lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+            current = get_proxy_pool()
+            updated = save_proxy_pool(current + lines)
+            clear_pending_states(context)
+            await update.message.reply_text(
+                "✅ <b>Proxies Saved Successfully</b>\n\n"
+                f"🌐 <b>Total Active Proxies:</b> <b>{len(updated)}</b>",
+                reply_markup=build_proxy_menu_keyboard(),
+                parse_mode="HTML",
+            )
+            return
+
+        if st == "proxy_remove":
+            current = get_proxy_pool()
+            if raw_text.upper() == "ALL":
+                next_pool: List[str] = []
+            elif raw_text.isdigit():
+                idx = int(raw_text) - 1
+                next_pool = [p for i, p in enumerate(current) if i != idx]
+            else:
+                norm_target = _normalize_proxy(raw_text)
+                next_pool = [p for p in current if p != norm_target and p != raw_text]
+            updated = save_proxy_pool(next_pool)
+            clear_pending_states(context)
+            await update.message.reply_text(
+                "🗑️ <b>Proxy List Updated</b>\n\n"
+                f"🌐 <b>Remaining Proxies:</b> <b>{len(updated)}</b>",
+                reply_markup=build_proxy_menu_keyboard(),
+                parse_mode="HTML",
+            )
+            return
+
         if st == "broadcast_msg":
             clear_pending_states(context)
             uids = list_all_user_ids()
@@ -1247,7 +1427,7 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             context.user_data["admin_state"] = "coupon_users"
             await update.message.reply_text(
                 "👥 <b>Coupon User Limit</b>\n\n"
-                "✍️ <b>Enter maximum users allowed to claim this coupon:</b>",
+                "✍️ <b>Enter the maximum number of users allowed to claim this coupon:</b>",
                 parse_mode="HTML",
             )
             return
@@ -1305,7 +1485,7 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 async def post_init(app: Application) -> None:
     await app.bot.set_my_commands([
         BotCommand("start", "Start bot & open menu"),
-        BotCommand("key", "Get Your Access Key"),
+        BotCommand("key", "Get your access key"),
         BotCommand("admin", "Admin panel (admin only)"),
     ])
 
@@ -1313,7 +1493,7 @@ async def post_init(app: Application) -> None:
 def main() -> None:
     token = os.environ.get("BOT_TOKEN", "").strip()
     if not token:
-        raise RuntimeError("BOT_TOKEN environment variable set karein.")
+        raise RuntimeError("Please set the BOT_TOKEN environment variable.")
     app = Application.builder().token(token).post_init(post_init).build()
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(CommandHandler("key", key_cmd))
