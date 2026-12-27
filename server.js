@@ -2,7 +2,9 @@ const express = require('express');
 const crypto = require('crypto');
 const path = require('path');
 const fs = require('fs');
-const { admin, db } = require(fs.existsSync(path.join(__dirname, 'firebase_init.js')) ? './firebase_init' : './firebase-init');
+const { admin, db } = require(
+  fs.existsSync(path.join(__dirname, 'firebase_init.js')) ? './firebase_init' : './firebase-init'
+);
 
 const app = express();
 app.use(express.json({ limit: '5mb' }));
@@ -13,11 +15,21 @@ const BUY_ACCOUNT_BOT = '@gbx_cpn_bot';
 const MINI_WEB_URL = String(process.env.MINI_WEB_URL || '').trim();
 const BOT_TOKEN = String(process.env.BOT_TOKEN || '').trim();
 
+const SWIGGY_BASES = {
+  profile: 'https://profile.swiggy.com',
+  disc: 'https://disc.swiggy.com',
+  chkout: 'https://chkout.swiggy.com',
+  payments: 'https://payments.swiggy.com',
+  maps: 'https://maps.swiggy.com',
+  dash: 'https://dash.swiggy.com',
+  pos: 'https://pos.swiggy.com'
+};
+
 const CHANNELS = {
-  "-1003332858806": { name: "📢 GBX LOOT", url: "https://t.me/+6ByfGDRBKgsxMjZl" },
-  "-1003630519339": { name: "📢 GBX EARN", url: "https://t.me/+OWrCoeF-JutmNjg1" },
-  "-1003197501531": { name: "📢 GBX ZONE", url: "https://t.me/+f2mWfDs6EUIxYTBl" },
-  "-1003862251237": { name: "💬 Join Group Chat (GC)", url: "https://t.me/+O_-kEF2f5f1kMjdl" }
+  '-1003332858806': { name: '📢 GBX LOOT', url: 'https://t.me/+6ByfGDRBKgsxMjZl' },
+  '-1003630519339': { name: '📢 GBX EARN', url: 'https://t.me/+OWrCoeF-JutmNjg1' },
+  '-1003197501531': { name: '📢 GBX ZONE', url: 'https://t.me/+f2mWfDs6EUIxYTBl' },
+  '-1003862251237': { name: '💬 Join Group Chat (GC)', url: 'https://t.me/+O_-kEF2f5f1kMjdl' }
 };
 
 // ─── DEVICE SPOOFER (MERGED FROM device_spoofer.py) ───
@@ -63,23 +75,41 @@ function buildDeviceProfile(seed) {
   };
 }
 
-function buildSwiggyHeaders(mobile, sessionToken = null, extra = null) {
+function buildSwiggyHeaders(mobile, sessionOrToken = null, extra = null) {
   const profile = buildDeviceProfile(mobile || 'guest');
+  const session = typeof sessionOrToken === 'object' && sessionOrToken !== null ? sessionOrToken : null;
+  const sessionToken = session ? (session.token || session.tid || '') : sessionOrToken;
+  const deviceId = String(session?.deviceId || session?.device_id || profile.device_id);
+  const tid = String(session?.tid || profile.tid);
+  const sid = String(session?.sid || profile.sid);
+
   const headers = {
     'User-Agent': profile.user_agent,
-    'X-Device-Id': profile.device_id,
-    'X-Tid': profile.tid,
-    'X-Sid': profile.sid,
+    'X-Device-Id': deviceId,
+    deviceid: deviceId,
+    swuid: deviceId,
+    'X-Tid': tid,
+    'X-Sid': sid,
     Accept: 'application/json',
     'Content-Type': 'application/json'
   };
-  if (sessionToken) headers.Authorization = `Bearer ${sessionToken}`;
+  if (sessionToken) {
+    headers.Authorization = `Bearer ${sessionToken}`;
+    headers.token = String(sessionToken);
+    headers['x-swiggy-auth'] = String(sessionToken);
+  }
+  if (session?.tid) headers.tid = String(session.tid);
+  if (session?.sid) headers.sid = String(session.sid);
+  if (session?.customerId) {
+    headers.customerId = String(session.customerId);
+    headers.userId = String(session.customerId);
+  }
   if (extra && typeof extra === 'object') Object.assign(headers, extra);
   return headers;
 }
 
 const GBX_KEY_RE = /^GBX-SWG-[A-Z0-9]{4}-[A-Z0-9]{3}$/;
-const LEGACY_KEY_RE = /^SWG-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/;
+const LEGACY_KEY_RE = /^(SWG|TNG)-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/;
 const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
 function generateDeterministicGbxKey(seed) {
@@ -181,6 +211,98 @@ async function resolveOwnerKey(req) {
   return rawKey;
 }
 
+// ─── PROXY POOL (STORED IN FIRESTORE: config/proxies) ───
+function normalizeProxyLine(line) {
+  const raw = String(line || '').trim().replace(/^[`"'"]|[`"'"]$/g, '').trim();
+  if (!raw) return '';
+  const low = raw.toLowerCase();
+  if (low.startsWith('http://') || low.startsWith('socks5://') || low.startsWith('socks4://')) return raw;
+  if (low.startsWith('https://')) return 'http://' + raw.slice(8);
+  const parts = raw.split(':');
+  if (parts.length === 4 && /^\d+$/.test(parts[1])) {
+    const [h, p, u, pw] = parts;
+    return `http://${u}:${pw}@${h}:${p}`;
+  }
+  if (raw.includes('@')) return `http://${raw}`;
+  if (parts.length === 2 && /^\d+$/.test(parts[1])) return `http://${raw}`;
+  return '';
+}
+
+async function getProxyPool() {
+  const snap = await db.collection('config').doc('proxies').get().catch(() => null);
+  const list = snap && snap.exists && Array.isArray(snap.data().list) ? snap.data().list : [];
+  return list.map(normalizeProxyLine).filter(Boolean);
+}
+
+async function saveProxyPool(list) {
+  const clean = Array.from(new Set((list || []).map(normalizeProxyLine).filter(Boolean)));
+  await db.collection('config').doc('proxies').set({
+    list: clean,
+    count: clean.length,
+    updatedBy: ADMIN_CHAT_ID,
+    updatedAt: admin.firestore.FieldValue.serverTimestamp()
+  }, { merge: false });
+  return clean;
+}
+
+function pickProxyForSeed(pool, seed) {
+  if (!Array.isArray(pool) || !pool.length) return '';
+  const digest = crypto.createHash('sha256').update(String(seed || 'default')).digest();
+  return pool[digest[0] % pool.length];
+}
+
+async function swiggyForward(url, { method = 'GET', headers = {}, body = null, seed = 'guest', timeoutMs = 20000 } = {}) {
+  const pool = await getProxyPool();
+  const pinnedProxy = pickProxyForSeed(pool, seed);
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const resp = await fetch(url, {
+      method,
+      headers,
+      body: body ? JSON.stringify(body) : undefined,
+      signal: ctrl.signal
+    });
+    const text = await resp.text();
+    let data = {};
+    try { data = text ? JSON.parse(text) : {}; } catch { data = { _raw: text.slice(0, 400) }; }
+    return { ok: resp.ok, status: resp.status, data, proxy: pinnedProxy };
+  } catch (err) {
+    return { ok: false, status: 0, data: { error: String(err?.message || err) }, proxy: pinnedProxy };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function getSessionDoc(ownerKey, mobile) {
+  const clean = String(mobile || '').replace(/\D/g, '').slice(-10);
+  if (!clean) return null;
+  const snap = await db.collection('sessions').doc(`${ownerKey}_${clean}`).get().catch(() => null);
+  return snap?.exists ? snap.data() : null;
+}
+
+function canonicalSessionRecord(ownerKey, telegramUserId, accessKey, mobile, raw = {}) {
+  const cleanMobile = String(mobile || raw.mobile || raw.phone || '').replace(/\D/g, '').slice(-10);
+  const dev = buildDeviceProfile(cleanMobile || ownerKey);
+  const tid = String(raw.tid || raw.token || '').trim();
+  const token = String(raw.token || raw.tid || '').trim();
+  return {
+    mobile: cleanMobile,
+    name: String(raw.name || raw.customerName || 'GBX').trim(),
+    customerId: String(raw.customerId || raw.userid || raw.user_id || '').trim(),
+    deviceId: String(raw.deviceId || raw.device_id || dev.device_id).trim(),
+    device_model: String(raw.device_model || dev.device_model).trim(),
+    sid: String(raw.sid || '').trim(),
+    tid,
+    token,
+    login_mode: String(raw.login_mode || 'otp'),
+    ownerKey,
+    telegramUserId,
+    accessKey,
+    updatedAt: new Date().toISOString()
+  };
+}
+
 // ─── STATIC / MINI WEB SERVING ───
 app.use('/assets', express.static(path.join(__dirname, 'assets')));
 app.get('/', (req, res) => {
@@ -192,6 +314,14 @@ app.get('/index.html', (req, res) => {
   const idx = path.join(__dirname, 'index.html');
   if (fs.existsSync(idx)) return res.sendFile(idx);
   res.status(404).send('index.html not found');
+});
+
+// ─── TOOLS & BULK OFF FOR NOW ───
+app.all('/api/tools/*', (req, res) => {
+  res.status(503).json({ success: false, disabled: true, error: 'Tools are currently OFF.' });
+});
+app.all('/api/bulk/*', (req, res) => {
+  res.status(503).json({ success: false, disabled: true, error: 'Bulk tools are currently OFF.' });
 });
 
 // ─── FIRESTORE API ROUTES ───
@@ -277,6 +407,68 @@ app.post('/api/auth/check_mobile', async (req, res) => {
   res.json({ success: true, registered: !snap.empty });
 });
 
+app.post('/api/auth/send_otp', async (req, res) => {
+  const ownerKey = await resolveOwnerKey(req);
+  const mobile = String(req.body?.mobile || '').replace(/\D/g, '').slice(-10);
+  if (mobile.length !== 10) return res.status(400).json({ success: false, error: 'Valid 10-digit mobile required' });
+  const dev = buildDeviceProfile(mobile);
+  const r = await swiggyForward(`${SWIGGY_BASES.profile}/api/v3/app/sms_otp?mobile=${mobile}`, {
+    headers: buildSwiggyHeaders(mobile, { deviceId: dev.device_id }),
+    seed: mobile
+  });
+  const tid = r.data?.tid || '';
+  const sid = r.data?.sid || '';
+  await db.collection('otp_pending').doc(`${ownerKey}_${mobile}`).set({
+    ownerKey, mobile, tid, sid, device_id: dev.device_id, updatedAt: new Date().toISOString()
+  }, { merge: true }).catch(() => {});
+  res.json({
+    success: r.ok && Number(r.data?.statusCode ?? 0) === 0,
+    sid,
+    tid,
+    device_id: dev.device_id,
+    error: r.data?.statusMessage || r.data?.error || ''
+  });
+});
+
+app.post('/api/auth/verify_otp', async (req, res) => {
+  const ownerKey = await resolveOwnerKey(req);
+  const uid = ownerKey.startsWith('tg_') ? ownerKey.slice(3) : '';
+  const rawKey = String(req.headers['x-user-key'] || '').trim().toUpperCase();
+  const mobile = String(req.body?.mobile || '').replace(/\D/g, '').slice(-10);
+  const otp = String(req.body?.otp || '').trim();
+  if (mobile.length !== 10 || !otp) return res.status(400).json({ success: false, error: 'mobile and otp required' });
+
+  const pendSnap = await db.collection('otp_pending').doc(`${ownerKey}_${mobile}`).get().catch(() => null);
+  const pend = pendSnap?.exists ? pendSnap.data() : {};
+  const headers = buildSwiggyHeaders(mobile, {
+    deviceId: req.body?.device_id || pend.device_id,
+    tid: req.body?.tid || pend.tid,
+    sid: req.body?.sid || pend.sid
+  });
+  const r = await swiggyForward(`${SWIGGY_BASES.profile}/api/v3/app/login/verify?otp_source=Sms-manual`, {
+    method: 'POST',
+    headers,
+    body: { otp, cloningSignalsData: { packageName: 'in.swiggy.android' } },
+    seed: mobile
+  });
+  const inner = r.data?.data && typeof r.data.data === 'object' ? r.data.data : {};
+  const ok = r.ok && Number(r.data?.statusCode ?? 0) === 0;
+  if (!ok) {
+    return res.json({ success: false, error: r.data?.statusMessage || r.data?.error || 'Invalid OTP' });
+  }
+  const record = canonicalSessionRecord(ownerKey, uid, rawKey, mobile, {
+    ...r.data,
+    ...inner,
+    tid: r.data?.tid || req.body?.tid || pend.tid || '',
+    sid: r.data?.sid || req.body?.sid || pend.sid || '',
+    deviceId: r.data?.deviceId || req.body?.device_id || pend.device_id || '',
+    name: inner.name || inner.customerName || 'GBX',
+    login_mode: 'otp'
+  });
+  await db.collection('sessions').doc(`${ownerKey}_${mobile}`).set(record, { merge: true });
+  res.json({ success: true, mobile, session: record });
+});
+
 app.get('/api/profile/:mobile', async (req, res) => {
   const ownerKey = await resolveOwnerKey(req);
   const mobile = String(req.params.mobile || '').replace(/\D/g, '').slice(-10);
@@ -300,20 +492,72 @@ app.get('/api/sessions', async (req, res) => {
 app.post('/api/auth/import_json', async (req, res) => {
   const ownerKey = await resolveOwnerKey(req);
   const telegramUserId = ownerKey.startsWith('tg_') ? ownerKey.slice(3) : '';
+  const rawKey = String(req.headers['x-user-key'] || '').trim().toUpperCase();
   const mobile = String(req.body?.mobile || req.body?.phone || '').replace(/\D/g, '').slice(-10);
   if (!mobile) return res.json({ success: false, error: 'mobile required' });
-  const device = buildDeviceProfile(mobile);
-  const record = {
-    ...req.body,
-    mobile,
-    ownerKey,
-    telegramUserId,
-    device_model: req.body?.device_model || device.device_model,
-    device_id: req.body?.device_id || device.device_id,
-    updatedAt: new Date().toISOString()
-  };
+  const record = canonicalSessionRecord(ownerKey, telegramUserId, rawKey, mobile, { ...req.body, login_mode: 'json' });
   await db.collection('sessions').doc(`${ownerKey}_${mobile}`).set(record, { merge: true });
-  res.json({ success: true, mobile, device });
+  res.json({ success: true, mobile, device: buildDeviceProfile(mobile) });
+});
+
+app.post('/api/accounts/:mobile/export', async (req, res) => {
+  const ownerKey = await resolveOwnerKey(req);
+  const mobile = String(req.params.mobile || '').replace(/\D/g, '').slice(-10);
+  const doc = await getSessionDoc(ownerKey, mobile);
+  if (!doc) return res.status(404).json({ success: false, error: 'Session not found' });
+  res.json({
+    success: true,
+    export: {
+      customerId: doc.customerId || '',
+      deviceId: doc.deviceId || '',
+      mobile: doc.mobile || mobile,
+      sid: doc.sid || '',
+      tid: doc.tid || '',
+      token: doc.token || doc.tid || ''
+    }
+  });
+});
+
+app.post('/api/accounts/:mobile/delete/start', async (req, res) => {
+  const ownerKey = await resolveOwnerKey(req);
+  const mobile = String(req.params.mobile || '').replace(/\D/g, '').slice(-10);
+  const doc = await getSessionDoc(ownerKey, mobile);
+  if (!doc) return res.json({ success: false, is_expired: true, error: 'Session not found' });
+  const r = await swiggyForward(`${SWIGGY_BASES.profile}/api/v1/delete/user_check`, {
+    headers: buildSwiggyHeaders(mobile, doc),
+    seed: mobile
+  });
+  await db.collection('delete_jobs').doc(`${ownerKey}_${mobile}`).set({
+    ownerKey, mobile, state: 'ready', updatedAt: new Date().toISOString()
+  }, { merge: true }).catch(() => {});
+  res.json({ success: r.ok && Number(r.data?.statusCode ?? -1) === 28, data: r.data, error: r.data?.statusMessage || r.data?.error || '' });
+});
+
+app.post('/api/accounts/:mobile/delete/confirm', async (req, res) => {
+  const ownerKey = await resolveOwnerKey(req);
+  const mobile = String(req.params.mobile || '').replace(/\D/g, '').slice(-10);
+  const otp = String(req.body?.otp || '').trim();
+  const doc = await getSessionDoc(ownerKey, mobile);
+  if (!doc) return res.json({ success: false, is_expired: true, error: 'Session not found' });
+  const r = await swiggyForward(`${SWIGGY_BASES.profile}/api/v1/delete/user`, {
+    method: 'POST',
+    headers: buildSwiggyHeaders(mobile, doc),
+    body: { otp },
+    seed: mobile
+  });
+  const ok = r.ok && Number(r.data?.statusCode ?? -1) === 33;
+  if (ok) {
+    await db.collection('sessions').doc(`${ownerKey}_${mobile}`).delete().catch(() => {});
+    await db.collection('delete_jobs').doc(`${ownerKey}_${mobile}`).set({ state: 'archived' }, { merge: true }).catch(() => {});
+  }
+  res.json({ success: ok, data: r.data, error: r.data?.statusMessage || r.data?.error || '' });
+});
+
+app.get('/api/accounts/:mobile/delete/status', async (req, res) => {
+  const ownerKey = await resolveOwnerKey(req);
+  const mobile = String(req.params.mobile || '').replace(/\D/g, '').slice(-10);
+  const snap = await db.collection('delete_jobs').doc(`${ownerKey}_${mobile}`).get().catch(() => null);
+  res.json({ state: snap?.exists ? snap.data().state || 'idle' : 'idle' });
 });
 
 app.get('/api/addresses/:mobile', async (req, res) => {
@@ -339,6 +583,29 @@ app.post('/api/addresses/add', async (req, res) => {
   res.json({ success: true, id: docRef.id });
 });
 
+app.post('/api/addresses/add_link', async (req, res) => {
+  const ownerKey = await resolveOwnerKey(req);
+  const link = String(req.body?.link || req.body?.url || '').trim();
+  const m = link.match(/[-+]?\d+\.\d+[,/]\s*[-+]?\d+\.\d+/);
+  const lat = req.body?.lat ?? (m ? Number(m[0].split(/[,/]/)[0]) : null);
+  const lng = req.body?.lng ?? (m ? Number(m[0].split(/[,/]/)[1]) : null);
+  if (lat == null || lng == null || Number.isNaN(Number(lat)) || Number.isNaN(Number(lng))) {
+    return res.json({ success: false, error: 'Could not extract lat/lng from link' });
+  }
+  const addr = {
+    ownerKey,
+    source: 'link',
+    link,
+    lat: Number(lat),
+    lng: Number(lng),
+    annotation: 'Home',
+    is_global: true,
+    createdAt: admin.firestore.FieldValue.serverTimestamp()
+  };
+  const docRef = await db.collection('addresses').add(addr);
+  res.json({ success: true, id: docRef.id, address: { id: docRef.id, ...addr } });
+});
+
 app.delete('/api/addresses/delete', async (req, res) => {
   const ownerKey = await resolveOwnerKey(req);
   const addressId = String(req.body?.address_id || '').trim();
@@ -350,6 +617,73 @@ app.delete('/api/addresses/delete', async (req, res) => {
   }
   await ref.delete().catch(() => {});
   res.json({ success: true, statusCode: 0 });
+});
+
+app.get('/api/location/reverse', async (req, res) => {
+  const ownerKey = await resolveOwnerKey(req);
+  const { lat, lng, mobile } = req.query;
+  const doc = await getSessionDoc(ownerKey, mobile);
+  const r = await swiggyForward(`${SWIGGY_BASES.maps}/addresses/nearby?lat_long=${lat},${lng}&radius_mtr=50000`, {
+    headers: buildSwiggyHeaders(mobile, doc),
+    seed: mobile || `${lat},${lng}`
+  });
+  const first = Array.isArray(r.data?.data) ? r.data.data[0] : null;
+  res.json({
+    success: true,
+    location: {
+      area: first?.area || first?.locality || 'Pinned Location',
+      address: first?.formatted_address || first?.address || `${lat}, ${lng}`
+    }
+  });
+});
+
+app.post('/api/search/restaurants', async (req, res) => {
+  const ownerKey = await resolveOwnerKey(req);
+  const mobile = String(req.query.mobile || req.body?.mobile || '');
+  const q = String(req.query.q || req.body?.q || req.body?.query || '');
+  const lat = req.query.lat ?? req.body?.lat;
+  const lng = req.query.lng ?? req.body?.lng;
+  const doc = await getSessionDoc(ownerKey, mobile);
+  const r = await swiggyForward(`${SWIGGY_BASES.disc}/api/v3/search/?lat=${lat}&lng=${lng}`, {
+    method: 'POST',
+    headers: buildSwiggyHeaders(mobile, doc),
+    body: { query: q.trim(), categoryPage: 'FOOD' },
+    seed: mobile || q
+  });
+  res.json({ success: r.ok, restaurants: r.data?.restaurants || [], error: r.data?.error || '' });
+});
+
+app.post('/api/search/menu', async (req, res) => {
+  const ownerKey = await resolveOwnerKey(req);
+  const { mobile, restaurant_id, query = '', lat, lng } = req.body || {};
+  const doc = await getSessionDoc(ownerKey, mobile);
+  const r = await swiggyForward(`${SWIGGY_BASES.disc}/api/v2/menu/${restaurant_id}?complete-menu=true&lat=${lat}&lng=${lng}`, {
+    method: 'POST',
+    headers: buildSwiggyHeaders(mobile, doc),
+    body: { query, source: 'SEARCH', takeaway: 0 },
+    seed: mobile || restaurant_id
+  });
+  res.json({ success: r.ok, restaurant: r.data?.restaurant || {}, categories: r.data?.categories || [], error: r.data?.error || '' });
+});
+
+app.post('/api/search/cart', async (req, res) => {
+  const ownerKey = await resolveOwnerKey(req);
+  const { mobile, restaurant = {}, items = [], address_id = '', lat, lng, cooking = '' } = req.body || {};
+  const doc = await getSessionDoc(ownerKey, mobile);
+  const r = await swiggyForward(`${SWIGGY_BASES.payments}/api/v3/update-cart`, {
+    method: 'POST',
+    headers: buildSwiggyHeaders(mobile, doc),
+    body: {
+      restaurantId: String(restaurant.id || ''),
+      restaurantName: String(restaurant.name || ''),
+      cartItems: items,
+      address_id: String(address_id || ''),
+      cartLatLong: { lat: Number(lat), lng: Number(lng) },
+      orderComment: String(cooking || '')
+    },
+    seed: mobile || restaurant.id
+  });
+  res.json({ success: r.ok, cart_id: r.data?.data?.cartId || '', bill: r.data?.data || null, error: r.data?.error || '' });
 });
 
 app.post('/api/accounts/remove_all', async (req, res) => {
@@ -438,7 +772,7 @@ app.all('/api/*', async (req, res) => {
   res.json({ success: true, note: 'Firestore backend active.' });
 });
 
-// ─── TELEGRAM BOT (FORCE-SUB + /START + /KEY + /ADMIN + BULK LOGIN/EXPORT IN SERVER.JS) ───
+// ─── TELEGRAM BOT (FORCE-SUB + /START + /KEY + /ADMIN + PROXY MANAGER + BULK LOGIN/EXPORT) ───
 async function tgApi(method, payload) {
   if (!BOT_TOKEN) return null;
   const resp = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/${method}`, {
@@ -477,6 +811,76 @@ function buildMainMenuReplyMarkup() {
     ],
     resize_keyboard: true
   };
+}
+
+function buildAdminPanelMarkup() {
+  return {
+    inline_keyboard: [
+      [{ text: '🌐 Proxy', callback_data: 'admin_proxy_menu' }],
+      [{ text: '👥 User List', callback_data: 'admin_user_list' }]
+    ]
+  };
+}
+
+function buildProxyMenuMarkup() {
+  return {
+    inline_keyboard: [
+      [
+        { text: '➕ Add', callback_data: 'admin_proxy_add' },
+        { text: '🗑️ Remove', callback_data: 'admin_proxy_remove' }
+      ],
+      [{ text: '⬅️ Back', callback_data: 'admin_back' }]
+    ]
+  };
+}
+
+async function sendAdminMenu(chatId, messageId = null) {
+  const pool = await getProxyPool();
+  const text =
+    `🛡️ <b>Admin Control Panel</b>\n\n` +
+    `🌐 <b>Saved Proxies:</b> <b>${pool.length}</b>`;
+  if (messageId) {
+    await tgApi('editMessageText', {
+      chat_id: chatId,
+      message_id: messageId,
+      text,
+      parse_mode: 'HTML',
+      reply_markup: buildAdminPanelMarkup()
+    });
+  } else {
+    await tgApi('sendMessage', {
+      chat_id: chatId,
+      text,
+      parse_mode: 'HTML',
+      reply_markup: buildAdminPanelMarkup()
+    });
+  }
+}
+
+async function sendProxyMenu(chatId, messageId = null) {
+  const pool = await getProxyPool();
+  const preview = pool.length
+    ? pool.slice(0, 20).map((p, i) => `${i + 1}. <code>${p}</code>`).join('\n')
+    : 'No proxies saved in Firebase.';
+  const text =
+    `🌐 <b>Proxy Manager (Firebase)</b>\n\n` +
+    `Total: <b>${pool.length}</b>\n\n${preview}`;
+  if (messageId) {
+    await tgApi('editMessageText', {
+      chat_id: chatId,
+      message_id: messageId,
+      text,
+      parse_mode: 'HTML',
+      reply_markup: buildProxyMenuMarkup()
+    });
+  } else {
+    await tgApi('sendMessage', {
+      chat_id: chatId,
+      text,
+      parse_mode: 'HTML',
+      reply_markup: buildProxyMenuMarkup()
+    });
+  }
 }
 
 async function getUserStats(userId) {
@@ -571,6 +975,7 @@ async function handleTelegramUpdate(update) {
     const q = update.callback_query;
     const user = q.from;
     const chatId = q.message?.chat?.id;
+    const messageId = q.message?.message_id;
     if (q.data === 'verify_subs' && chatId) {
       const unjoined = await getUnjoinedChannels(user.id);
       if (unjoined.length) {
@@ -584,6 +989,57 @@ async function handleTelegramUpdate(update) {
       await getOrCreateTelegramAccessKey(user.id, user.username || '');
       await tgApi('answerCallbackQuery', { callback_query_id: q.id, text: 'Verified!' });
       await sendStartWelcome(chatId, user);
+      return;
+    }
+
+    if (chatId && Number(user.id) === ADMIN_CHAT_ID) {
+      if (q.data === 'admin_back') {
+        await db.collection('bot_users').doc(String(user.id)).set({ admin_state: '' }, { merge: true }).catch(() => {});
+        await tgApi('answerCallbackQuery', { callback_query_id: q.id });
+        await sendAdminMenu(chatId, messageId);
+        return;
+      }
+      if (q.data === 'admin_proxy_menu') {
+        await db.collection('bot_users').doc(String(user.id)).set({ admin_state: '' }, { merge: true }).catch(() => {});
+        await tgApi('answerCallbackQuery', { callback_query_id: q.id });
+        await sendProxyMenu(chatId, messageId);
+        return;
+      }
+      if (q.data === 'admin_proxy_add') {
+        await db.collection('bot_users').doc(String(user.id)).set({ admin_state: 'await_proxy_add' }, { merge: true }).catch(() => {});
+        await tgApi('answerCallbackQuery', { callback_query_id: q.id });
+        await tgApi('sendMessage', {
+          chat_id: chatId,
+          text: '➕ Proxy bhejein (ek ya multiple lines, `ip:port:user:pass` ya `http://...`). Save hote hi Firebase mein store hoga.',
+          parse_mode: 'Markdown',
+          reply_markup: { inline_keyboard: [[{ text: '⬅️ Back', callback_data: 'admin_proxy_menu' }]] }
+        });
+        return;
+      }
+      if (q.data === 'admin_proxy_remove') {
+        await db.collection('bot_users').doc(String(user.id)).set({ admin_state: 'await_proxy_remove' }, { merge: true }).catch(() => {});
+        const pool = await getProxyPool();
+        const listing = pool.length ? pool.map((p, i) => `${i + 1}. <code>${p}</code>`).join('\n') : 'Empty';
+        await tgApi('answerCallbackQuery', { callback_query_id: q.id });
+        await tgApi('sendMessage', {
+          chat_id: chatId,
+          text: `🗑️ Remove karne ke liye proxy number (e.g. <code>1</code>), exact proxy line, ya <code>ALL</code> bhejein:\n\n${listing}`,
+          parse_mode: 'HTML',
+          reply_markup: { inline_keyboard: [[{ text: '⬅️ Back', callback_data: 'admin_proxy_menu' }]] }
+        });
+        return;
+      }
+      if (q.data === 'admin_user_list') {
+        const snap = await db.collection('bot_users').limit(50).get().catch(() => ({ docs: [] }));
+        const ids = snap.docs.map(d => d.id);
+        await tgApi('answerCallbackQuery', { callback_query_id: q.id });
+        await tgApi('sendMessage', {
+          chat_id: chatId,
+          text: `👥 Users (${ids.length}):\n${ids.join(', ') || 'None'}`,
+          reply_markup: { inline_keyboard: [[{ text: '⬅️ Back', callback_data: 'admin_back' }]] }
+        });
+        return;
+      }
     }
     return;
   }
@@ -622,11 +1078,49 @@ async function handleTelegramUpdate(update) {
   }
 
   if (text === '/admin' && Number(user.id) === ADMIN_CHAT_ID) {
-    await tgApi('sendMessage', {
-      chat_id: chatId,
-      text: `Admin ID: ${ADMIN_CHAT_ID}\nChannels: ${JSON.stringify(CHANNELS, null, 2)}`
-    });
+    await db.collection('bot_users').doc(String(user.id)).set({ admin_state: '' }, { merge: true }).catch(() => {});
+    await sendAdminMenu(chatId);
     return;
+  }
+
+  if (Number(user.id) === ADMIN_CHAT_ID && text) {
+    const uSnap = await db.collection('bot_users').doc(String(user.id)).get().catch(() => null);
+    const adminState = uSnap?.exists ? String(uSnap.data().admin_state || '') : '';
+    if (adminState === 'await_proxy_add') {
+      const lines = text.split(/\r?\n/).map(x => x.trim()).filter(Boolean);
+      const cur = await getProxyPool();
+      const updated = await saveProxyPool([...cur, ...lines]);
+      await db.collection('bot_users').doc(String(user.id)).set({ admin_state: '' }, { merge: true }).catch(() => {});
+      await tgApi('sendMessage', {
+        chat_id: chatId,
+        text: `✅ Proxies updated in Firebase! Total: <b>${updated.length}</b>`,
+        parse_mode: 'HTML',
+        reply_markup: buildProxyMenuMarkup()
+      });
+      return;
+    }
+    if (adminState === 'await_proxy_remove') {
+      const cur = await getProxyPool();
+      let next = cur;
+      if (text.toUpperCase() === 'ALL') {
+        next = [];
+      } else if (/^\d+$/.test(text)) {
+        const idx = Number(text) - 1;
+        next = cur.filter((_, i) => i !== idx);
+      } else {
+        const norm = normalizeProxyLine(text);
+        next = cur.filter(p => p !== norm && p !== text);
+      }
+      const updated = await saveProxyPool(next);
+      await db.collection('bot_users').doc(String(user.id)).set({ admin_state: '' }, { merge: true }).catch(() => {});
+      await tgApi('sendMessage', {
+        chat_id: chatId,
+        text: `🗑️ Proxy list updated in Firebase! Total: <b>${updated.length}</b>`,
+        parse_mode: 'HTML',
+        reply_markup: buildProxyMenuMarkup()
+      });
+      return;
+    }
   }
 
   if (text === '💰 Wallet') {
