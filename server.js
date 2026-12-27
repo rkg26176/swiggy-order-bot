@@ -452,7 +452,8 @@ async function claimLateNightForSession(ownerKey, mobile, slot = 1) {
     return { mobile: cleanMobile, success: false, error: `Campaign error: ${err?.message || err}` };
   }
 
-  const deviceId = String(doc.deviceId || doc.device_id || '');
+  const devFallback = buildDeviceProfile(cleanMobile);
+  const deviceId = String(doc.deviceId || doc.device_id || devFallback.device_id);
   const headers = {
     Host: 'events.swiggy.com',
     Accept: 'application/json, text/plain, */*',
@@ -474,10 +475,13 @@ async function claimLateNightForSession(ownerKey, mobile, slot = 1) {
   const pinnedProxy = pickProxyForSeed(pool, cleanMobile);
   const agent = makeProxyAgent(pinnedProxy);
 
+  const checkCtrl = new AbortController();
+  const checkTimer = setTimeout(() => checkCtrl.abort(), 12000);
   const checkResp = await fetch(`${LATE_NIGHT_NOTIFY_URL}?campaign=${encodeURIComponent(campaign)}`, {
     headers,
+    signal: checkCtrl.signal,
     ...(agent ? { agent } : {})
-  }).catch(() => null);
+  }).catch(() => null).finally(() => clearTimeout(checkTimer));
   if (checkResp && checkResp.ok) {
     const checkJson = await checkResp.json().catch(() => ({}));
     if (checkJson?.shouldNotify === true && checkJson?.value) {
@@ -488,12 +492,22 @@ async function claimLateNightForSession(ownerKey, mobile, slot = 1) {
     }
   }
 
-  const voteResp = await fetch(LATE_NIGHT_NOTIFY_URL, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ campaign, value: Number(slot) || 1, note: '' }),
-    ...(agent ? { agent } : {})
-  });
+  const voteCtrl = new AbortController();
+  const voteTimer = setTimeout(() => voteCtrl.abort(), 15000);
+  let voteResp;
+  try {
+    voteResp = await fetch(LATE_NIGHT_NOTIFY_URL, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ campaign, value: Number(slot) || 1, note: '' }),
+      signal: voteCtrl.signal,
+      ...(agent ? { agent } : {})
+    });
+  } catch (err) {
+    return { mobile: cleanMobile, success: false, error: `network: ${err?.message || err}` };
+  } finally {
+    clearTimeout(voteTimer);
+  }
   const voteJson = await voteResp.json().catch(() => ({}));
   const msg = String(voteJson?.status_message || voteJson?.message || `HTTP ${voteResp.status}`);
   const ok =
@@ -901,7 +915,7 @@ app.get('/api/location/reverse', async (req, res) => {
   const doc = await getSessionDoc(ownerKey, mobile);
   const r = await swiggyForward(`${SWIGGY_BASES.maps}/addresses/nearby?lat_long=${lat},${lng}&radius_mtr=50000`, {
     headers: buildSwiggyHeaders(mobile, doc),
-    seed: mobile || `${lat},${lng}`
+    seed: mobile || ownerKey
   });
   const first = Array.isArray(r.data?.data) ? r.data.data[0] : null;
   res.json({
@@ -974,7 +988,7 @@ app.post('/api/search/restaurants', async (req, res) => {
     method: 'POST',
     headers: buildSwiggyHeaders(mobile, doc),
     body: { query: q.trim(), categoryPage: 'FOOD' },
-    seed: mobile || q
+    seed: mobile || ownerKey
   });
   res.json({ success: r.ok, restaurants: r.data?.restaurants || [], error: r.data?.error || '' });
 });
@@ -987,7 +1001,7 @@ app.post('/api/search/menu', async (req, res) => {
     method: 'POST',
     headers: buildSwiggyHeaders(mobile, doc),
     body: { query, source: 'SEARCH', takeaway: 0 },
-    seed: mobile || restaurant_id
+    seed: mobile || ownerKey
   });
   res.json({ success: r.ok, restaurant: r.data?.restaurant || {}, categories: r.data?.categories || [], error: r.data?.error || '' });
 });
@@ -1015,7 +1029,7 @@ app.post('/api/search/cart', async (req, res) => {
       cartLatLong: { lat: Number(lat), lng: Number(lng) },
       orderComment: String(cooking || '')
     },
-    seed: mobile || restaurant.id
+    seed: mobile || ownerKey
   });
   res.json({ success: r.ok, cart_id: r.data?.data?.cartId || '', bill: r.data?.data || null, error: r.data?.error || '' });
 });
