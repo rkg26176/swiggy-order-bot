@@ -1,13 +1,14 @@
 {
-  "name": "storelex_store",
-  "short_name": "storelexstore",
+  "name": "GBX Swiggy Pro",
+  "short_name": "GBX Swiggy",
+  "description": "GBX Swiggy Pro Telegram Mini App",
   "start_url": "./index.html",
   "display": "standalone",
-  "background_color": "#090d16",
-  "theme_color": "#06b6d4",
+  "background_color": "#fafbfd",
+  "theme_color": "#38bdf8",
   "icons": [
     {
-      "src": "data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><rect width=%22100%22 height=%22100%22 rx=%2222%22 fill=%22%2306b6d4%22/><text x=%2250%22 y=%2268%22 font-size=%2255%22 text-anchor=%22middle%22 fill=%22%23fff%22>⚡</text></svg>",
+      "src": "data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><rect width=%22100%22 height=%22100%22 rx=%2222%22 fill=%22%2338bdf8%22/><path d=%22M52 22 C36 22 28 32 36 46 C44 60 66 54 66 68 C66 78 50 80 34 74%22 fill=%22none%22 stroke=%22%23fff%22 stroke-linecap=%22round%22 stroke-width=%2211%22/></svg>",
       "sizes": "192x192",
       "type": "image/svg+xml"
     }
