@@ -2,9 +2,7 @@ const express = require('express');
 const crypto = require('crypto');
 const path = require('path');
 const fs = require('fs');
-const { admin, db } = require(
-  fs.existsSync(path.join(__dirname, 'firebase_init.js')) ? './firebase_init' : './firebase-init'
-);
+const { spawn } = require('child_process');
 
 process.on('uncaughtException', (err) => {
   console.error('[FATAL] uncaughtException:', err);
@@ -22,9 +20,60 @@ const ADMIN_CHAT_ID = Number(process.env.ADMIN_CHAT_ID || 8053042225);
 const MERCHANT_NAME = String(process.env.MERCHANT_NAME || 'Merchant').trim();
 const MINI_WEB_URL = String(process.env.MINI_WEB_URL || '').trim();
 const BOT_TOKEN = String(process.env.BOT_TOKEN || '').trim();
-
 const MIN_WALLET_TOPUP = 15.0;
 
+// ─── SAFE FIREBASE INIT (NEVER CRASHES FRONTEND) ───
+let admin = null;
+let db = null;
+try {
+  const fbPath = fs.existsSync(path.join(__dirname, 'firebase_init.js')) ? './firebase_init' : './firebase-init';
+  const fb = require(fbPath);
+  admin = fb.admin || null;
+  db = fb.db || null;
+  console.log('[Firebase] Loaded successfully.');
+} catch (err) {
+  console.error('[Firebase] Failed to load (frontend will still run):', err && err.message ? err.message : err);
+}
+
+function getDb() {
+  if (!db) throw new Error('Firebase Firestore is not initialized. Check firebase_init.js and deploy logs.');
+  return db;
+}
+
+// ─── STATIC / MINI WEB SERVING (ALWAYS FIRST — LOADS EVEN IF FIREBASE FAILS) ───
+app.use('/assets', express.static(path.join(__dirname, 'assets')));
+app.get('/', (req, res) => {
+  const idx = path.join(__dirname, 'index.html');
+  if (fs.existsSync(idx)) return res.sendFile(idx);
+  res.type('html').send('<!doctype html><html><body><h3>GBX Swiggy Pro Mini Web</h3><p>index.html missing.</p></body></html>');
+});
+app.get('/index.html', (req, res) => {
+  const idx = path.join(__dirname, 'index.html');
+  if (fs.existsSync(idx)) return res.sendFile(idx);
+  res.status(404).send('index.html not found');
+});
+app.get('/manifest.json', (req, res) => {
+  const m = path.join(__dirname, 'manifest.json');
+  if (fs.existsSync(m)) return res.sendFile(m);
+  res.status(404).end();
+});
+app.get('/sw.js', (req, res) => {
+  const s = path.join(__dirname, 'sw.js');
+  if (fs.existsSync(s)) return res.sendFile(s);
+  res.status(404).end();
+});
+app.get('/health', async (req, res) => {
+  const pool = await getProxyPool().catch(() => []);
+  res.json({
+    ok: true,
+    service: 'gbx-swiggy-pro-web',
+    firebaseReady: Boolean(db),
+    proxies: pool.length,
+    ts: Date.now()
+  });
+});
+
+// ─── CONSTANTS ───
 const SWIGGY_BASES = {
   profile: 'https://profile.swiggy.com',
   disc: 'https://disc.swiggy.com',
@@ -175,6 +224,7 @@ function verifyTelegramInitData(initData, botToken) {
 async function getOrCreateTelegramAccessKey(telegramUserId, username = '') {
   const uid = String(telegramUserId || '').trim();
   if (!uid) return '';
+  if (!db) return generateDeterministicGbxKey(`tg_user:${uid}`);
   const botRef = db.collection('bot_users').doc(uid);
   const walletRef = db.collection('wallets').doc(uid);
   const [snap, wSnap] = await Promise.all([
@@ -209,25 +259,25 @@ async function getOrCreateTelegramAccessKey(telegramUserId, username = '') {
       verified: true,
       admin_chat_id: ADMIN_CHAT_ID,
       updatedAt: admin.firestore.FieldValue.serverTimestamp()
-    }, { merge: true }).catch(() => {}),
+    }, { merge: true }).catch((e) => console.error('[DB] bot_users set:', e.message)),
     walletRef.set({
       balance: prevBalance,
       updatedAt: admin.firestore.FieldValue.serverTimestamp()
-    }, { merge: true }).catch(() => {}),
+    }, { merge: true }).catch((e) => console.error('[DB] wallets set:', e.message)),
     db.collection('access_keys').doc(key).set({
       key,
       telegramUserId: uid,
       ownerKey: `tg_${uid}`,
       active: true,
       updatedAt: admin.firestore.FieldValue.serverTimestamp()
-    }, { merge: true }).catch(() => {}),
+    }, { merge: true }).catch((e) => console.error('[DB] access_keys set:', e.message)),
     db.collection('users').doc(key).set({
       accessKey: key,
       telegramUserId: uid,
       ownerKey: `tg_${uid}`,
       adminChatId: ADMIN_CHAT_ID,
       updatedAt: admin.firestore.FieldValue.serverTimestamp()
-    }, { merge: true }).catch(() => {})
+    }, { merge: true }).catch((e) => console.error('[DB] users set:', e.message))
   ]);
   return key;
 }
@@ -235,6 +285,7 @@ async function getOrCreateTelegramAccessKey(telegramUserId, username = '') {
 async function resolveOwnerKey(req) {
   const rawKey = String(req.headers['x-user-key'] || '').trim().toUpperCase();
   if (!rawKey) return 'default_guest';
+  if (!db) return rawKey;
   if (GBX_KEY_RE.test(rawKey) || LEGACY_KEY_RE.test(rawKey)) {
     const keySnap = await db.collection('access_keys').doc(rawKey).get().catch(() => null);
     if (keySnap && keySnap.exists && keySnap.data().telegramUserId) {
@@ -248,7 +299,7 @@ async function resolveOwnerKey(req) {
   return rawKey;
 }
 
-// ─── PROXY POOL (READ FROM FIRESTORE config/proxies) ───
+// ─── PROXY POOL ───
 function normalizeProxyLine(line) {
   const raw = String(line || '').trim().replace(/^[`"'"]|[`"'"]$/g, '').trim();
   if (!raw) return '';
@@ -266,6 +317,7 @@ function normalizeProxyLine(line) {
 }
 
 async function getProxyPool() {
+  if (!db) return [];
   const snap = await db.collection('config').doc('proxies').get().catch(() => null);
   const list = snap && snap.exists && Array.isArray(snap.data().list) ? snap.data().list : [];
   return list.map(normalizeProxyLine).filter(Boolean);
@@ -301,6 +353,7 @@ async function swiggyForward(url, { method = 'GET', headers = {}, body = null, s
 }
 
 async function getSessionDoc(ownerKey, mobile) {
+  if (!db) return null;
   const clean = String(mobile || '').replace(/\D/g, '').slice(-10);
   if (!clean) return null;
   const snap = await db.collection('sessions').doc(`${ownerKey}_${clean}`).get().catch(() => null);
@@ -331,6 +384,7 @@ function canonicalSessionRecord(ownerKey, telegramUserId, accessKey, mobile, raw
 
 // ─── CONFIG HELPERS ───
 async function getConfigDoc(id, fallback = {}) {
+  if (!db) return fallback;
   const snap = await db.collection('config').doc(id).get().catch(() => null);
   return snap && snap.exists ? snap.data() : fallback;
 }
@@ -359,6 +413,7 @@ function buildUpiUrl(amount, txid, upiId) {
 }
 
 async function getWalletBalance(uid) {
+  if (!db) return 0;
   const cleanUid = String(uid || '').trim();
   if (!cleanUid) return 0;
   const [wSnap, uSnap] = await Promise.all([
@@ -472,9 +527,11 @@ async function claimLateNightForSession(ownerKey, mobile, slot = 1) {
   if (checkResp && checkResp.ok) {
     const checkJson = await checkResp.json().catch(() => ({}));
     if (checkJson?.shouldNotify === true && checkJson?.value) {
-      await db.collection('offer_claims').add({
-        ownerKey, mobile: cleanMobile, offer: 'night', status: 'already', campaign, createdAt: new Date().toISOString()
-      }).catch(() => {});
+      if (db) {
+        await db.collection('offer_claims').add({
+          ownerKey, mobile: cleanMobile, offer: 'night', status: 'already', campaign, createdAt: new Date().toISOString()
+        }).catch((e) => console.error('[DB] offer_claims add:', e.message));
+      }
       return { mobile: cleanMobile, success: true, status: 'already', message: 'Already voted' };
     }
   }
@@ -507,38 +564,13 @@ async function claimLateNightForSession(ownerKey, mobile, slot = 1) {
     return { mobile: cleanMobile, success: false, error: `rejected: ${msg}` };
   }
 
-  await db.collection('offer_claims').add({
-    ownerKey, mobile: cleanMobile, offer: 'night', status: 'claimed', campaign, createdAt: new Date().toISOString()
-  }).catch(() => {});
+  if (db) {
+    await db.collection('offer_claims').add({
+      ownerKey, mobile: cleanMobile, offer: 'night', status: 'claimed', campaign, createdAt: new Date().toISOString()
+    }).catch((e) => console.error('[DB] offer_claims add:', e.message));
+  }
   return { mobile: cleanMobile, success: true, status: 'claimed', message: 'Claimed for tonight' };
 }
-
-// ─── STATIC / MINI WEB SERVING ───
-app.use('/assets', express.static(path.join(__dirname, 'assets')));
-app.get('/', (req, res) => {
-  const idx = path.join(__dirname, 'index.html');
-  if (fs.existsSync(idx)) return res.sendFile(idx);
-  res.type('html').send('<!doctype html><html><body><h3>GBX Swiggy Pro Mini Web</h3><p>index.html missing.</p></body></html>');
-});
-app.get('/index.html', (req, res) => {
-  const idx = path.join(__dirname, 'index.html');
-  if (fs.existsSync(idx)) return res.sendFile(idx);
-  res.status(404).send('index.html not found');
-});
-app.get('/manifest.json', (req, res) => {
-  const m = path.join(__dirname, 'manifest.json');
-  if (fs.existsSync(m)) return res.sendFile(m);
-  res.status(404).end();
-});
-app.get('/sw.js', (req, res) => {
-  const s = path.join(__dirname, 'sw.js');
-  if (fs.existsSync(s)) return res.sendFile(s);
-  res.status(404).end();
-});
-app.get('/health', async (req, res) => {
-  const pool = await getProxyPool().catch(() => []);
-  res.json({ ok: true, service: 'gbx-swiggy-pro-web', proxies: pool.length, ts: Date.now() });
-});
 
 // ─── QR & UPI REDIRECT HELPERS ───
 app.get('/api/pay/qr', async (req, res) => {
@@ -565,7 +597,7 @@ app.get('/api/pay/upi', (req, res) => {
 // ─── MAINTENANCE & AUTH ───
 app.get('/api/maintenance', async (req, res) => {
   try {
-    const snap = await db.collection('config').doc('maintenance').get();
+    const snap = await getDb().collection('config').doc('maintenance').get();
     res.json({ success: true, maintenance: snap.exists ? Boolean(snap.data().maintenance) : false });
   } catch {
     res.json({ success: true, maintenance: false });
@@ -578,7 +610,7 @@ app.get('/api/me', async (req, res) => {
   const [balance, fee, uSnap] = await Promise.all([
     getWalletBalance(uid),
     getOrderFee(),
-    db.collection('bot_users').doc(uid).get().catch(() => null)
+    db ? db.collection('bot_users').doc(uid).get().catch(() => null) : Promise.resolve(null)
   ]);
   const u = uSnap && uSnap.exists ? uSnap.data() : {};
   res.json({
@@ -593,6 +625,7 @@ app.get('/api/me', async (req, res) => {
 app.get('/api/auth/validate_key/:key', async (req, res) => {
   const key = String(req.params.key || '').trim().toUpperCase();
   if (!GBX_KEY_RE.test(key) && !LEGACY_KEY_RE.test(key)) return res.json({ valid: false });
+  if (!db) return res.json({ valid: false, error: 'Firebase unavailable' });
   const snap = await db.collection('access_keys').doc(key).get().catch(() => null);
   if (!snap || !snap.exists || snap.data().active === false) return res.json({ valid: false });
   res.json({ valid: true, access_key: key, telegramUserId: snap.data().telegramUserId || '' });
@@ -610,18 +643,20 @@ app.post('/api/auth/validate_webapp', async (req, res) => {
   }
   const hash = crypto.createHash('sha256').update(initData || 'tg').digest('hex').toUpperCase();
   const accessKey = `GBX-SWG-${hash.slice(0, 4)}-${hash.slice(4, 7)}`;
-  await db.collection('access_keys').doc(accessKey).set({
-    key: accessKey,
-    active: true,
-    updatedAt: admin.firestore.FieldValue.serverTimestamp()
-  }, { merge: true }).catch(() => {});
+  if (db) {
+    await db.collection('access_keys').doc(accessKey).set({
+      key: accessKey,
+      active: true,
+      updatedAt: admin.firestore.FieldValue.serverTimestamp()
+    }, { merge: true }).catch((e) => console.error('[DB] access_keys set:', e.message));
+  }
   return res.json({ valid: true, access_key: accessKey });
 });
 
 app.post('/api/auth/check_mobile', async (req, res) => {
   const ownerKey = await resolveOwnerKey(req);
   const mobile = String(req.body?.mobile || '').replace(/\D/g, '').slice(-10);
-  if (!mobile) return res.json({ success: false, registered: false });
+  if (!mobile || !db) return res.json({ success: false, registered: false });
   const snap = await db.collection('sessions').where('ownerKey', '==', ownerKey).where('mobile', '==', mobile).limit(1).get().catch(() => ({ empty: true }));
   res.json({ success: true, registered: !snap.empty });
 });
@@ -637,9 +672,11 @@ app.post('/api/auth/send_otp', async (req, res) => {
   });
   const tid = r.data?.tid || '';
   const sid = r.data?.sid || '';
-  await db.collection('otp_pending').doc(`${ownerKey}_${mobile}`).set({
-    ownerKey, mobile, tid, sid, device_id: dev.device_id, updatedAt: new Date().toISOString()
-  }, { merge: true }).catch(() => {});
+  if (db) {
+    await db.collection('otp_pending').doc(`${ownerKey}_${mobile}`).set({
+      ownerKey, mobile, tid, sid, device_id: dev.device_id, updatedAt: new Date().toISOString()
+    }, { merge: true }).catch((e) => console.error('[DB] otp_pending set:', e.message));
+  }
   res.json({
     success: r.ok && Number(r.data?.statusCode ?? 0) === 0,
     sid,
@@ -657,7 +694,7 @@ app.post('/api/auth/verify_otp', async (req, res) => {
   const otp = String(req.body?.otp || '').trim();
   if (mobile.length !== 10 || !otp) return res.status(400).json({ success: false, error: 'Mobile and OTP are required.' });
 
-  const pendSnap = await db.collection('otp_pending').doc(`${ownerKey}_${mobile}`).get().catch(() => null);
+  const pendSnap = db ? await db.collection('otp_pending').doc(`${ownerKey}_${mobile}`).get().catch(() => null) : null;
   const pend = pendSnap?.exists ? pendSnap.data() : {};
   const headers = buildSwiggyHeaders(mobile, {
     deviceId: req.body?.device_id || pend.device_id,
@@ -683,7 +720,9 @@ app.post('/api/auth/verify_otp', async (req, res) => {
     name: inner.name || inner.customerName || 'GBX',
     login_mode: 'otp'
   });
-  await db.collection('sessions').doc(`${ownerKey}_${mobile}`).set(record, { merge: true });
+  if (db) {
+    await db.collection('sessions').doc(`${ownerKey}_${mobile}`).set(record, { merge: true }).catch((e) => console.error('[DB] sessions set:', e.message));
+  }
   res.json({ success: true, mobile, session: record });
 });
 
@@ -696,6 +735,7 @@ app.get('/api/profile/:mobile', async (req, res) => {
 });
 
 app.get('/api/sessions', async (req, res) => {
+  if (!db) return res.json({ success: true, sessions: [] });
   const ownerKey = await resolveOwnerKey(req);
   const snap = await db.collection('sessions').where('ownerKey', '==', ownerKey).get().catch(() => ({ docs: [] }));
   res.json({ success: true, sessions: snap.docs.map(d => d.data()) });
@@ -708,11 +748,14 @@ app.post('/api/auth/import_json', async (req, res) => {
   const mobile = String(req.body?.mobile || req.body?.phone || '').replace(/\D/g, '').slice(-10);
   if (!mobile) return res.json({ success: false, error: 'Mobile number is required.' });
   const record = canonicalSessionRecord(ownerKey, uid, rawKey, mobile, { ...req.body, login_mode: 'json' });
-  await db.collection('sessions').doc(`${ownerKey}_${mobile}`).set(record, { merge: true });
+  if (db) {
+    await db.collection('sessions').doc(`${ownerKey}_${mobile}`).set(record, { merge: true }).catch((e) => console.error('[DB] import_json:', e.message));
+  }
   res.json({ success: true, mobile, device: buildDeviceProfile(mobile) });
 });
 
 app.post('/api/login/json', async (req, res) => {
+  if (!db) return res.json({ success: false, error: 'Firebase unavailable.' });
   const raw = String(req.body?.json_data || '').trim().toUpperCase();
   const snap = await db.collection('access_keys').doc(raw).get().catch(() => null);
   if (!snap || !snap.exists || snap.data().active === false) {
@@ -751,16 +794,20 @@ app.post('/api/accounts/:mobile/export', async (req, res) => {
 });
 
 app.post('/api/accounts/:mobile/mark_used', async (req, res) => {
-  const ownerKey = await resolveOwnerKey(req);
-  const mobile = String(req.params.mobile || '').replace(/\D/g, '').slice(-10);
-  await db.collection('sessions').doc(`${ownerKey}_${mobile}`).set({ is_done: true, order_count: 1 }, { merge: true }).catch(() => {});
+  if (db) {
+    const ownerKey = await resolveOwnerKey(req);
+    const mobile = String(req.params.mobile || '').replace(/\D/g, '').slice(-10);
+    await db.collection('sessions').doc(`${ownerKey}_${mobile}`).set({ is_done: true, order_count: 1 }, { merge: true }).catch(() => {});
+  }
   res.json({ success: true });
 });
 
 app.post('/api/accounts/:mobile/mark_fresh', async (req, res) => {
-  const ownerKey = await resolveOwnerKey(req);
-  const mobile = String(req.params.mobile || '').replace(/\D/g, '').slice(-10);
-  await db.collection('sessions').doc(`${ownerKey}_${mobile}`).set({ is_done: false, is_ordered: false, order_count: 0 }, { merge: true }).catch(() => {});
+  if (db) {
+    const ownerKey = await resolveOwnerKey(req);
+    const mobile = String(req.params.mobile || '').replace(/\D/g, '').slice(-10);
+    await db.collection('sessions').doc(`${ownerKey}_${mobile}`).set({ is_done: false, is_ordered: false, order_count: 0 }, { merge: true }).catch(() => {});
+  }
   res.json({ success: true });
 });
 
@@ -777,7 +824,9 @@ app.post('/api/accounts/:mobile/delete/start', async (req, res) => {
     headers: buildSwiggyHeaders(mobile, doc),
     seed: mobile
   });
-  await db.collection('delete_jobs').doc(`${ownerKey}_${mobile}`).set({ ownerKey, mobile, state: 'ready', updatedAt: new Date().toISOString() }, { merge: true }).catch(() => {});
+  if (db) {
+    await db.collection('delete_jobs').doc(`${ownerKey}_${mobile}`).set({ ownerKey, mobile, state: 'ready', updatedAt: new Date().toISOString() }, { merge: true }).catch(() => {});
+  }
   res.json({ success: r.ok && Number(r.data?.statusCode ?? -1) === 28, data: r.data, error: r.data?.statusMessage || r.data?.error || '' });
 });
 
@@ -794,7 +843,7 @@ app.post('/api/accounts/:mobile/delete/confirm', async (req, res) => {
     seed: mobile
   });
   const ok = r.ok && Number(r.data?.statusCode ?? -1) === 33;
-  if (ok) {
+  if (ok && db) {
     await db.collection('sessions').doc(`${ownerKey}_${mobile}`).delete().catch(() => {});
     await db.collection('delete_jobs').doc(`${ownerKey}_${mobile}`).set({ state: 'archived' }, { merge: true }).catch(() => {});
   }
@@ -802,6 +851,7 @@ app.post('/api/accounts/:mobile/delete/confirm', async (req, res) => {
 });
 
 app.get('/api/accounts/:mobile/delete/status', async (req, res) => {
+  if (!db) return res.json({ state: 'idle' });
   const ownerKey = await resolveOwnerKey(req);
   const mobile = String(req.params.mobile || '').replace(/\D/g, '').slice(-10);
   const snap = await db.collection('delete_jobs').doc(`${ownerKey}_${mobile}`).get().catch(() => null);
@@ -809,23 +859,28 @@ app.get('/api/accounts/:mobile/delete/status', async (req, res) => {
 });
 
 app.post('/api/accounts/remove_all', async (req, res) => {
-  const ownerKey = await resolveOwnerKey(req);
-  const snap = await db.collection('sessions').where('ownerKey', '==', ownerKey).get().catch(() => ({ docs: [] }));
-  const batch = db.batch();
-  snap.docs.forEach(d => batch.delete(d.ref));
-  await batch.commit().catch(() => {});
+  if (db) {
+    const ownerKey = await resolveOwnerKey(req);
+    const snap = await db.collection('sessions').where('ownerKey', '==', ownerKey).get().catch(() => ({ docs: [] }));
+    const batch = db.batch();
+    snap.docs.forEach(d => batch.delete(d.ref));
+    await batch.commit().catch(() => {});
+  }
   res.json({ success: true });
 });
 
 app.delete('/api/accounts/:mobile', async (req, res) => {
-  const ownerKey = await resolveOwnerKey(req);
-  const mobile = String(req.params.mobile || '').replace(/\D/g, '').slice(-10);
-  await db.collection('sessions').doc(`${ownerKey}_${mobile}`).delete().catch(() => {});
+  if (db) {
+    const ownerKey = await resolveOwnerKey(req);
+    const mobile = String(req.params.mobile || '').replace(/\D/g, '').slice(-10);
+    await db.collection('sessions').doc(`${ownerKey}_${mobile}`).delete().catch(() => {});
+  }
   res.json({ success: true });
 });
 
 // ─── ADDRESSES ───
 app.get('/api/addresses/:mobile', async (req, res) => {
+  if (!db) return res.json({ success: true, global_addresses: [], account_addresses: [], addresses: [] });
   const ownerKey = await resolveOwnerKey(req);
   const mobile = String(req.params.mobile || 'global');
   const snap = await db.collection('addresses').where('ownerKey', '==', ownerKey).get().catch(() => ({ docs: [] }));
@@ -836,6 +891,7 @@ app.get('/api/addresses/:mobile', async (req, res) => {
 });
 
 app.post('/api/addresses/add', async (req, res) => {
+  if (!db) return res.json({ success: false, error: 'Firebase unavailable.' });
   const ownerKey = await resolveOwnerKey(req);
   const uid = ownerKey.startsWith('tg_') ? ownerKey.slice(3) : '';
   const docRef = await db.collection('addresses').add({
@@ -849,6 +905,7 @@ app.post('/api/addresses/add', async (req, res) => {
 });
 
 app.put('/api/addresses/edit', async (req, res) => {
+  if (!db) return res.json({ success: false, error: 'Firebase unavailable.' });
   const ownerKey = await resolveOwnerKey(req);
   const addressId = String(req.body?.address_id || '').trim();
   if (!addressId) return res.json({ success: false, error: 'address_id is required.' });
@@ -865,6 +922,7 @@ app.put('/api/addresses/edit', async (req, res) => {
 });
 
 app.post('/api/addresses/add_link', async (req, res) => {
+  if (!db) return res.json({ success: false, error: 'Firebase unavailable.' });
   const ownerKey = await resolveOwnerKey(req);
   const link = String(req.body?.link || req.body?.url || '').trim();
   const m = link.match(/[-+]?\d+\.\d+[,/]\s*[-+]?\d+\.\d+/);
@@ -882,6 +940,7 @@ app.post('/api/addresses/add_link', async (req, res) => {
 });
 
 app.delete('/api/addresses/delete', async (req, res) => {
+  if (!db) return res.json({ success: false, error: 'Firebase unavailable.' });
   const ownerKey = await resolveOwnerKey(req);
   const addressId = String(req.body?.address_id || '').trim();
   if (!addressId) return res.json({ success: false, error: 'address_id is required.' });
@@ -956,12 +1015,8 @@ app.get('/api/location/autocomplete', async (req, res) => {
   }
 });
 
-app.get('/api/location/place', (req, res) => {
-  res.json({ success: false, error: 'Use autocomplete coordinates.' });
-});
-app.get('/api/location/details', (req, res) => {
-  res.json({ success: false, error: 'Use autocomplete coordinates.' });
-});
+app.get('/api/location/place', (req, res) => res.json({ success: false, error: 'Use autocomplete coordinates.' }));
+app.get('/api/location/details', (req, res) => res.json({ success: false, error: 'Use autocomplete coordinates.' }));
 
 app.post('/api/search/restaurants', async (req, res) => {
   const ownerKey = await resolveOwnerKey(req);
@@ -992,13 +1047,8 @@ app.post('/api/search/menu', async (req, res) => {
   res.json({ success: r.ok, restaurant: r.data?.restaurant || {}, categories: r.data?.categories || [], error: r.data?.error || '' });
 });
 
-app.post('/api/search/menu_search', (req, res) => {
-  res.json({ success: true, items: [] });
-});
-
-app.post('/api/search/outlets', (req, res) => {
-  res.json({ success: true, outlets: [] });
-});
+app.post('/api/search/menu_search', (req, res) => res.json({ success: true, items: [] }));
+app.post('/api/search/outlets', (req, res) => res.json({ success: true, outlets: [] }));
 
 app.post('/api/search/cart', async (req, res) => {
   const ownerKey = await resolveOwnerKey(req);
@@ -1022,6 +1072,7 @@ app.post('/api/search/cart', async (req, res) => {
 
 // ─── CART STATE, CHECKOUT & BULK ───
 app.get('/api/cart/state', async (req, res) => {
+  if (!db) return res.json({ success: true, cart: null, loc: null });
   const ownerKey = await resolveOwnerKey(req);
   const snap = await db.collection('carts').doc(ownerKey).get().catch(() => null);
   const data = snap && snap.exists ? snap.data() : {};
@@ -1029,12 +1080,14 @@ app.get('/api/cart/state', async (req, res) => {
 });
 
 app.put('/api/cart/state', async (req, res) => {
-  const ownerKey = await resolveOwnerKey(req);
-  await db.collection('carts').doc(ownerKey).set({
-    cart: req.body?.cart || null,
-    loc: req.body?.loc || null,
-    updatedAt: admin.firestore.FieldValue.serverTimestamp()
-  }, { merge: true }).catch(() => {});
+  if (db) {
+    const ownerKey = await resolveOwnerKey(req);
+    await db.collection('carts').doc(ownerKey).set({
+      cart: req.body?.cart || null,
+      loc: req.body?.loc || null,
+      updatedAt: admin.firestore.FieldValue.serverTimestamp()
+    }, { merge: true }).catch(() => {});
+  }
   res.json({ success: true });
 });
 
@@ -1045,6 +1098,7 @@ app.post('/api/cart/add_address_to_account', (req, res) => {
 });
 
 app.post('/api/cart/address_by_link', async (req, res) => {
+  if (!db) return res.json({ success: false, error: 'Firebase unavailable.' });
   const ownerKey = await resolveOwnerKey(req);
   const link = String(req.body?.link || '').trim();
   const m = link.match(/[-+]?\d+\.\d+[,/]\s*[-+]?\d+\.\d+/);
@@ -1056,30 +1110,16 @@ app.post('/api/cart/address_by_link', async (req, res) => {
   res.json({ success: true, address: { id: docRef.id, lat, lng } });
 });
 
-app.post('/api/cart/import_group', (req, res) => {
-  res.json({ success: false, error: 'Group cart import requires a live Swiggy group session.' });
-});
-
-app.post('/api/checkout/one/status', (req, res) => {
-  res.json({ success: true, active: false });
-});
-
-app.post('/api/checkout/coupons', (req, res) => {
-  res.json({ success: true, coupons: [] });
-});
-
-app.post('/api/checkout/payment_options', (req, res) => {
-  res.json({
-    success: true,
-    upi: { enabled: true, apps: ['GPay', 'PhonePe', 'Paytm'] },
-    card: { enabled: true },
-    cod: { enabled: true }
-  });
-});
-
-app.post('/api/checkout/price', (req, res) => {
-  res.json({ success: false, action_failed: true, error: 'Coupon pricing unavailable on this endpoint.' });
-});
+app.post('/api/cart/import_group', (req, res) => res.json({ success: false, error: 'Group cart import requires a live Swiggy group session.' }));
+app.post('/api/checkout/one/status', (req, res) => res.json({ success: true, active: false }));
+app.post('/api/checkout/coupons', (req, res) => res.json({ success: true, coupons: [] }));
+app.post('/api/checkout/payment_options', (req, res) => res.json({
+  success: true,
+  upi: { enabled: true, apps: ['GPay', 'PhonePe', 'Paytm'] },
+  card: { enabled: true },
+  cod: { enabled: true }
+}));
+app.post('/api/checkout/price', (req, res) => res.json({ success: false, action_failed: true, error: 'Coupon pricing unavailable on this endpoint.' }));
 
 app.post('/api/checkout/place', async (req, res) => {
   const ownerKey = await resolveOwnerKey(req);
@@ -1095,72 +1135,40 @@ app.post('/api/checkout/place', async (req, res) => {
   const txnId = `TXN${Date.now()}`;
   const upiId = await getActiveUpiId();
   const upiUrl = buildUpiUrl(amount, txnId, upiId);
-  await db.collection('orders').add({
-    ownerKey,
-    mobile: String(req.body?.mobile || ''),
-    order_id: orderId,
-    txn_id: txnId,
-    amount,
-    payment_method: method,
-    status_label: method === 'cod' ? 'Placed' : 'Payment Pending',
-    restaurant: req.body?.snap?.restaurant || 'Swiggy Order',
-    items: req.body?.snap?.items || [],
-    bill_lines: req.body?.snap?.bill_lines || [],
-    address: req.body?.snap?.address || {},
-    created_at: new Date().toISOString()
-  }).catch(() => {});
+  if (db) {
+    await db.collection('orders').add({
+      ownerKey,
+      mobile: String(req.body?.mobile || ''),
+      order_id: orderId,
+      txn_id: txnId,
+      amount,
+      payment_method: method,
+      status_label: method === 'cod' ? 'Placed' : 'Payment Pending',
+      restaurant: req.body?.snap?.restaurant || 'Swiggy Order',
+      items: req.body?.snap?.items || [],
+      bill_lines: req.body?.snap?.bill_lines || [],
+      address: req.body?.snap?.address || {},
+      created_at: new Date().toISOString()
+    }).catch((e) => console.error('[DB] orders add:', e.message));
+  }
   res.json({ success: true, order_id: orderId, txn_id: txnId, method, upi_url: upiUrl });
 });
 
-app.post('/api/checkout/payment_status', (req, res) => {
-  res.json({ success: true, paid: false, confirmed: false, state: 'pending' });
-});
-
-app.post('/api/checkout/confirm', (req, res) => {
-  res.json({ success: true, confirmed: true, how: 'manual' });
-});
-
-app.post('/api/checkout/order_status', (req, res) => {
-  res.json({ success: true, status: 'Placed', final: false });
-});
-
-app.post('/api/claim_fc', (req, res) => {
-  res.json({ success: false, claimed: false, error: 'FC claim is currently disabled.' });
-});
-
-app.post('/api/bulk/start', (req, res) => {
-  res.json({ success: true, run_id: `run_${Date.now()}` });
-});
-
-app.post('/api/bulk/prepare', (req, res) => {
-  res.json({ success: false, status: 'error', error: 'Bulk prepare is currently OFF.' });
-});
-
-app.post('/api/bulk/place', (req, res) => {
-  res.json({ success: false, error: 'Bulk place is currently OFF.' });
-});
-
-app.post('/api/bulk/reset', (req, res) => {
-  res.json({ success: true });
-});
-
-app.post('/api/bulk/close_order', (req, res) => {
-  res.json({ success: false, error: 'Not supported.' });
-});
-
-app.post('/api/order/eligible_addresses', (req, res) => {
-  res.json({ success: true, eligible_ids: [] });
-});
-
-app.post('/api/order/change_address', (req, res) => {
-  res.json({ success: false, error: 'Change address is not supported.' });
-});
-
-app.post('/api/order_link/:mobile/:orderId', (req, res) => {
-  res.json({ success: false, error: 'Tracking link not available yet.' });
-});
+app.post('/api/checkout/payment_status', (req, res) => res.json({ success: true, paid: false, confirmed: false, state: 'pending' }));
+app.post('/api/checkout/confirm', (req, res) => res.json({ success: true, confirmed: true, how: 'manual' }));
+app.post('/api/checkout/order_status', (req, res) => res.json({ success: true, status: 'Placed', final: false }));
+app.post('/api/claim_fc', (req, res) => res.json({ success: false, claimed: false, error: 'FC claim is currently disabled.' }));
+app.post('/api/bulk/start', (req, res) => res.json({ success: true, run_id: `run_${Date.now()}` }));
+app.post('/api/bulk/prepare', (req, res) => res.json({ success: false, status: 'error', error: 'Bulk prepare is currently OFF.' }));
+app.post('/api/bulk/place', (req, res) => res.json({ success: false, error: 'Bulk place is currently OFF.' }));
+app.post('/api/bulk/reset', (req, res) => res.json({ success: true }));
+app.post('/api/bulk/close_order', (req, res) => res.json({ success: false, error: 'Not supported.' }));
+app.post('/api/order/eligible_addresses', (req, res) => res.json({ success: true, eligible_ids: [] }));
+app.post('/api/order/change_address', (req, res) => res.json({ success: false, error: 'Change address is not supported.' }));
+app.post('/api/order_link/:mobile/:orderId', (req, res) => res.json({ success: false, error: 'Tracking link not available yet.' }));
 
 app.get('/api/order_detail/:mobile/:orderId', async (req, res) => {
+  if (!db) return res.json({ success: false, error: 'Firebase unavailable.' });
   const ownerKey = await resolveOwnerKey(req);
   const snap = await db.collection('orders')
     .where('ownerKey', '==', ownerKey)
@@ -1170,20 +1178,21 @@ app.get('/api/order_detail/:mobile/:orderId', async (req, res) => {
   res.json({ success: true, order: snap.docs[0].data() });
 });
 
-app.post('/api/rating/:mobile/:orderId', (req, res) => {
-  res.json({ success: true, rated: true });
-});
+app.post('/api/rating/:mobile/:orderId', (req, res) => res.json({ success: true, rated: true }));
 
 app.post('/api/paylog', async (req, res) => {
-  const ownerKey = await resolveOwnerKey(req);
-  const events = Array.isArray(req.body?.events) ? req.body.events : [];
-  if (events.length) {
-    await db.collection('paylogs').add({ ownerKey, events, createdAt: admin.firestore.FieldValue.serverTimestamp() }).catch(() => {});
+  if (db) {
+    const ownerKey = await resolveOwnerKey(req);
+    const events = Array.isArray(req.body?.events) ? req.body.events : [];
+    if (events.length) {
+      await db.collection('paylogs').add({ ownerKey, events, createdAt: admin.firestore.FieldValue.serverTimestamp() }).catch(() => {});
+    }
   }
   res.json({ success: true });
 });
 
 app.get('/api/orders/:mobile', async (req, res) => {
+  if (!db) return res.json({ success: true, orders: [] });
   const ownerKey = await resolveOwnerKey(req);
   const mobile = String(req.params.mobile || '');
   const snap = await db.collection('orders').where('ownerKey', '==', ownerKey).where('mobile', '==', mobile).get().catch(() => ({ docs: [] }));
@@ -1191,12 +1200,14 @@ app.get('/api/orders/:mobile', async (req, res) => {
 });
 
 app.get('/api/orders_recent', async (req, res) => {
+  if (!db) return res.json({ success: true, orders: [] });
   const ownerKey = await resolveOwnerKey(req);
   const snap = await db.collection('orders').where('ownerKey', '==', ownerKey).limit(50).get().catch(() => ({ docs: [] }));
   res.json({ success: true, orders: snap.docs.map(d => d.data()) });
 });
 
 app.get('/api/offers/claimed', async (req, res) => {
+  if (!db) return res.json({ success: true, mobiles: [] });
   const ownerKey = await resolveOwnerKey(req);
   const offer = String(req.query.offer || '');
   const snap = await db.collection('offer_claims').where('ownerKey', '==', ownerKey).where('offer', '==', offer).get().catch(() => ({ docs: [] }));
@@ -1229,19 +1240,48 @@ app.all('/api/tools/*', (req, res) => {
 });
 
 app.all('/api/*', async (req, res) => {
-  const ownerKey = await resolveOwnerKey(req);
-  const mobile = String(req.body?.mobile || req.query?.mobile || '');
-  const requestHeadersPreview = buildSwiggyHeaders(mobile);
-  await db.collection('api_audit').add({
-    ownerKey,
-    method: req.method,
-    path: req.path,
-    deviceId: requestHeadersPreview['X-Device-Id'],
-    createdAt: admin.firestore.FieldValue.serverTimestamp()
-  }).catch(() => {});
+  if (db) {
+    const ownerKey = await resolveOwnerKey(req);
+    const mobile = String(req.body?.mobile || req.query?.mobile || '');
+    const requestHeadersPreview = buildSwiggyHeaders(mobile);
+    await db.collection('api_audit').add({
+      ownerKey,
+      method: req.method,
+      path: req.path,
+      deviceId: requestHeadersPreview['X-Device-Id'],
+      createdAt: admin.firestore.FieldValue.serverTimestamp()
+    }).catch(() => {});
+  }
   res.json({ success: true, note: 'Firestore Mini Web backend active.' });
 });
 
+// ─── OPTIONAL SINGLE-REPO BOT CHILD PROCESS ───
+let botProc = null;
+function startBotChildIfEnabled() {
+  if (process.env.TELEGRAM_POLLING !== '1') return;
+  if (!BOT_TOKEN) {
+    console.warn('[BOT] TELEGRAM_POLLING=1 set, but BOT_TOKEN is missing.');
+    return;
+  }
+  const pyBin = process.env.PYTHON_BIN || 'python3';
+  const botPath = path.join(__dirname, 'bot.py');
+  if (!fs.existsSync(botPath)) return;
+
+  const launch = () => {
+    botProc = spawn(pyBin, [botPath], {
+      stdio: 'inherit',
+      env: { ...process.env, PYTHONUNBUFFERED: '1' }
+    });
+    botProc.on('exit', (code, sig) => {
+      console.warn(`[BOT] exited (code=${code}, sig=${sig}); restarting in 5s...`);
+      botProc = null;
+      setTimeout(launch, 5000);
+    });
+  };
+  launch();
+}
+
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`GBX Swiggy Pro Mini Web server listening on 0.0.0.0:${PORT}`);
+  startBotChildIfEnabled();
 });
