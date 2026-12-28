@@ -6,6 +6,7 @@ import contextvars
 from datetime import datetime, timedelta, timezone
 import hashlib
 import html
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import inspect
 import io
 import json
@@ -14,6 +15,7 @@ import math
 import os
 import re
 import secrets
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 import urllib.parse
@@ -30,7 +32,7 @@ from telegram import (
     Update,
     WebAppInfo,
 )
-from telegram.error import TelegramError
+from telegram.error import Conflict, TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -48,10 +50,11 @@ ADMIN_CHAT_ID = int(os.environ.get("ADMIN_CHAT_ID", "8053042225"))
 BUY_ACCOUNT_BOT = os.environ.get("BUY_ACCOUNT_BOT", "@gbx_cpn_bot").strip()
 SUPPORT_BOT_URL = os.environ.get("SUPPORT_BOT_URL", "https://t.me/gbx_support_bot").strip()
 MERCHANT_NAME = os.environ.get("MERCHANT_NAME", "Merchant").strip()
-DEFAULT_MINI_WEB_URL = "https://swiggy-order-bot-production.up.railway.app/"
+DEFAULT_MINI_WEB_URL = "https://swiggy-order-bot-production-f1aedd95.up.railway.app/"
 MINI_WEB_URL = os.environ.get("MINI_WEB_URL", "").strip()
 FIREBASE_PROJECT_ID = os.environ.get("FIREBASE_PROJECT_ID", "gbxswiggyorderbot").strip()
 FIREBASE_DB_URL = os.environ.get("FIREBASE_DB_URL", "").strip().rstrip("/")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 IST = timezone(timedelta(hours=5, minutes=30))
 MIN_WALLET_TOPUP = 15.0
@@ -1244,7 +1247,6 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await query.answer("Admin access required.", show_alert=True)
         return
 
-    # ─── ADMIN DEPOSIT APPROVE / REJECT ───
     if data.startswith("dep_approve:") or data.startswith("dep_reject:"):
         action, txid = data.split(":", 1)
         dep_ref = fb_ref(f"wallet_deposits/{txid}")
@@ -1302,7 +1304,6 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             )
             return
 
-        # Reject path
         dep["status"] = "rejected"
         dep["verified_at"] = processed_str
         dep_ref.update({"status": "rejected", "verified_at": processed_str, "rejected_by": user.id})
@@ -1486,7 +1487,6 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     user = update.effective_user
     raw_text = (update.message.text or "").strip()
 
-    # Always prioritize menu options and clear stale pending states first
     if raw_text in ALL_MENU_LABELS:
         clear_pending_states(context)
         if raw_text == MENU_TEXT_WEB:
@@ -1534,7 +1534,6 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             )
         return
 
-    # Admin multi-step states
     if user.id == ADMIN_CHAT_ID and context.user_data.get("admin_state"):
         st = context.user_data["admin_state"]
 
@@ -1657,7 +1656,6 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             )
             return
 
-    # User awaiting UTR / Reference number for wallet deposit
     if context.user_data.get("awaiting_utr_txid"):
         txid = str(context.user_data["awaiting_utr_txid"])
         dep_ref = fb_ref(f"wallet_deposits/{txid}")
@@ -1747,7 +1745,6 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         dep_ref.update({"admin_approval_message_id": admin_msg.message_id})
         return
 
-    # User awaiting promo coupon claim
     if context.user_data.get("awaiting_promo_coupon"):
         res = redeem_bot_promo_coupon(user.id, raw_text)
         if not res.get("ok"):
@@ -1766,7 +1763,6 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         )
         return
 
-    # User awaiting custom wallet amount
     if context.user_data.get("awaiting_wallet_amount"):
         ok, amount, err = validate_custom_wallet_amount(raw_text)
         if not ok:
@@ -1775,6 +1771,88 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         clear_pending_states(context)
         await send_upi_qr(update, context, amount)
         return
+
+
+# ─── MINI WEB HTTP SERVER (RUNS ON RAILWAY $PORT INSIDE bot.py) ───
+class MiniWebHandler(SimpleHTTPRequestHandler):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, directory=BASE_DIR, **kwargs)
+
+    def _send_json(self, code: int, payload: dict[str, Any]) -> None:
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        p = parsed.path
+        if p == "/":
+            self.path = "/index.html"
+            return super().do_GET()
+        if p == "/health":
+            self._send_json(200, {"ok": True, "service": "gbx-swiggy-pro-bot-web", "ts": int(time.time())})
+            return
+        if p == "/api/maintenance":
+            self._send_json(200, {"success": True, "maintenance": False})
+            return
+        if p == "/api/sessions":
+            self._send_json(200, {"success": True, "sessions": []})
+            return
+        if p.startswith("/api/auth/validate_key/"):
+            key = p.rsplit("/", 1)[-1].upper()
+            doc = fb_ref(f"access_keys/{key}").get()
+            valid = isinstance(doc, dict) and doc.get("active", True) is not False
+            self._send_json(200, {"valid": valid, "access_key": key if valid else ""})
+            return
+        if p == "/api/me":
+            self._send_json(200, {"success": True, "balance": 0.0, "fee": get_order_fee(), "min_deposit": MIN_WALLET_TOPUP, "is_owner": False})
+            return
+        return super().do_GET()
+
+    def do_POST(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        p = parsed.path
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        body_raw = self.rfile.read(length) if length > 0 else b"{}"
+        try:
+            body = json.loads(body_raw.decode("utf-8") or "{}")
+        except Exception:
+            body = {}
+
+        if p == "/api/auth/validate_webapp":
+            init_data = str(body.get("init_data") or "")
+            m = re.search(r'"id"\s*:\s*(\d+)', init_data)
+            if m:
+                uid = int(m.group(1))
+                key = get_or_create_user_access_key(uid)
+                self._send_json(200, {"valid": True, "access_key": key, "telegramUserId": str(uid)})
+                return
+            self._send_json(200, {"valid": True, "access_key": "GBX-SWG-WEB0-001"})
+            return
+        self._send_json(200, {"success": True})
+
+    def log_message(self, format: str, *args: Any) -> None:
+        pass
+
+
+def start_mini_web_server() -> ThreadingHTTPServer:
+    port = int(os.environ.get("PORT", "8080"))
+    server = ThreadingHTTPServer(("0.0.0.0", port), MiniWebHandler)
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    logger.info(f"Mini Web HTTP server listening on 0.0.0.0:{port}")
+    return server
+
+
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    err = context.error
+    if isinstance(err, Conflict):
+        logger.warning("Telegram polling Conflict: another bot instance is already running with this token.")
+        return
+    logger.exception("Unhandled Telegram error: %s", err)
 
 
 async def post_init(app: Application) -> None:
@@ -1786,17 +1864,19 @@ async def post_init(app: Application) -> None:
 
 
 def main() -> None:
+    start_mini_web_server()
     token = os.environ.get("BOT_TOKEN", "").strip()
     if not token:
         raise RuntimeError("Please set the BOT_TOKEN environment variable.")
     app = Application.builder().token(token).post_init(post_init).build()
+    app.add_error_handler(error_handler)
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(CommandHandler("key", key_cmd))
     app.add_handler(CommandHandler("admin", admin_cmd))
     app.add_handler(CallbackQueryHandler(callback_router))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_bulk_upload))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_router))
-    app.run_polling()
+    app.run_polling(drop_pending_updates=True)
 
 
 if __name__ == "__main__":
