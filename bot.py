@@ -50,7 +50,7 @@ ADMIN_CHAT_ID = int(os.environ.get("ADMIN_CHAT_ID", "8053042225"))
 BUY_ACCOUNT_BOT = os.environ.get("BUY_ACCOUNT_BOT", "@gbx_cpn_bot").strip()
 SUPPORT_BOT_URL = os.environ.get("SUPPORT_BOT_URL", "https://t.me/gbx_support_bot").strip()
 MERCHANT_NAME = os.environ.get("MERCHANT_NAME", "Merchant").strip()
-DEFAULT_MINI_WEB_URL = "https://swiggy-order-bot-production-f1aedd95.up.railway.app/"
+DEFAULT_MINI_WEB_URL = "https://swiggy-order-bot-production.up.railway.app/"
 MINI_WEB_URL = os.environ.get("MINI_WEB_URL", "").strip()
 FIREBASE_PROJECT_ID = os.environ.get("FIREBASE_PROJECT_ID", "gbxswiggyorderbot").strip()
 FIREBASE_DB_URL = os.environ.get("FIREBASE_DB_URL", "").strip().rstrip("/")
@@ -1786,12 +1786,23 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def end_headers(self) -> None:
+        path_only = urllib.parse.urlparse(self.path).path
+        if path_only in ("/sw.js", "/index.html", "/"):
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+        super().end_headers()
+
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         p = parsed.path
         if p == "/":
             self.path = "/index.html"
             return super().do_GET()
+        if p in ("/assets/css/style.css", "/style.css"):
+            candidate = os.path.join(BASE_DIR, p.lstrip("/"))
+            if not os.path.exists(candidate) and os.path.exists(os.path.join(BASE_DIR, "style.css")):
+                self.path = "/style.css"
+                return super().do_GET()
         if p == "/health":
             self._send_json(200, {"ok": True, "service": "gbx-swiggy-pro-bot-web", "ts": int(time.time())})
             return
