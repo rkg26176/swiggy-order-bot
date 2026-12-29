@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import ast
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import contextvars
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -18,6 +19,7 @@ import secrets
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
+import urllib.error
 import urllib.parse
 from urllib import request as urlrequest
 import zipfile
@@ -67,6 +69,48 @@ PAYMENT_SESSION_TTL_SECONDS = 15 * 60
 
 UPI_ID_RE = re.compile(r"^[a-zA-Z0-9._-]{2,256}@[a-zA-Z]{2,64}$")
 UTR_RE = re.compile(r"^\d{12}$")
+
+SWIGGY_BASES = {
+    "profile": "https://profile.swiggy.com",
+    "disc": "https://disc.swiggy.com",
+    "chkout": "https://chkout.swiggy.com",
+    "payments": "https://payments.swiggy.com",
+    "maps": "https://maps.swiggy.com",
+    "dash": "https://dash.swiggy.com",
+    "pos": "https://pos.swiggy.com",
+}
+
+LATE_NIGHT_OFFER_PAGE = "https://events.swiggy.com/pick-your-late-night-offer?utm_source=app&utm_medium=share"
+LATE_NIGHT_NOTIFY_URL = "https://events.swiggy.com/api/notify"
+EVENT_UA = (
+    "Mozilla/5.0 (Linux; Android 16; CPH2585 Build/TP1A.220905.001; wv) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 "
+    "Chrome/153.0.8010.36 Mobile Safari/537.36"
+)
+
+ANDROID_PROFILES = [
+    {
+        "device_model": "Pixel 8 Pro",
+        "os_version": "14",
+        "build_id": "AP2A.240905.003",
+        "app_version": "4.68.0",
+        "user_agent": "Swiggy-Android/4.68.0 (Android 14; Pixel 8 Pro; build AP2A.240905.003)",
+    },
+    {
+        "device_model": "OnePlus 12R",
+        "os_version": "14",
+        "build_id": "CPH2585_14.0.0.830",
+        "app_version": "4.68.0",
+        "user_agent": "Swiggy-Android/4.68.0 (Android 14; OnePlus 12R; build CPH2585_14.0.0.830)",
+    },
+    {
+        "device_model": "Galaxy S24 Ultra",
+        "os_version": "14",
+        "build_id": "UP1A.231005.007",
+        "app_version": "4.67.2",
+        "user_agent": "Swiggy-Android/4.67.2 (Android 14; SM-S928B; build UP1A.231005.007)",
+    },
+]
 
 CHANNELS: Dict[str, Dict[str, str]] = {
     "-1003332858806": {"name": "📢 GBX LOOT", "url": "https://t.me/+6ByfGDRBKgsxMjZl"},
@@ -132,6 +176,58 @@ def styled_inline_btn(text: str, style: str | None = None, **kwargs: Any) -> Inl
     if style and _INLINE_SUPPORTS_STYLE:
         return InlineKeyboardButton(text=text, style=style, **kwargs)  # type: ignore[call-arg]
     return InlineKeyboardButton(text=text, **kwargs)
+
+
+# ─── DEVICE SPOOFER & SWIGGY HEADERS ───
+def build_device_profile(seed: str) -> Dict[str, Any]:
+    digest = hashlib.sha256(str(seed or "default").encode("utf-8")).hexdigest()
+    idx = int(digest[16:20], 16) % len(ANDROID_PROFILES)
+    base = ANDROID_PROFILES[idx]
+    jitter = (int(digest[0:8], 16) / 0xFFFFFFFF - 0.5) * 0.0004
+    return {
+        "device_id": digest[:16],
+        "tid": f"tid_{digest[16:40]}",
+        "sid": f"sid_{digest[40:64]}",
+        "device_model": base["device_model"],
+        "os_version": base["os_version"],
+        "build_id": base["build_id"],
+        "app_version": base["app_version"],
+        "user_agent": base["user_agent"],
+        "lat_jitter": round(jitter, 6),
+    }
+
+
+def build_swiggy_headers(mobile: str, session: Optional[Dict[str, Any]] = None, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    profile = build_device_profile(mobile or "guest")
+    sess = session if isinstance(session, dict) else {}
+    token = str(sess.get("token") or sess.get("tid") or "").strip()
+    device_id = str(sess.get("deviceId") or sess.get("device_id") or profile["device_id"]).strip()
+    tid = str(sess.get("tid") or profile["tid"]).strip()
+    sid = str(sess.get("sid") or profile["sid"]).strip()
+    headers = {
+        "User-Agent": profile["user_agent"],
+        "X-Device-Id": device_id,
+        "deviceid": device_id,
+        "swuid": device_id,
+        "X-Tid": tid,
+        "X-Sid": sid,
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+        headers["token"] = token
+        headers["x-swiggy-auth"] = token
+    if sess.get("tid"):
+        headers["tid"] = str(sess["tid"])
+    if sess.get("sid"):
+        headers["sid"] = str(sess["sid"])
+    if sess.get("customerId"):
+        headers["customerId"] = str(sess["customerId"])
+        headers["userId"] = str(sess["customerId"])
+    if extra:
+        headers.update(extra)
+    return headers
 
 
 # ─── FIREBASE ADMIN INIT (INTEGRATED) ───
@@ -291,6 +387,42 @@ class ProxyPinScope:
             _proxy_ctx.reset(self._pin_tok)
         if self._pool_tok is not None:
             _proxy_pool_ctx.reset(self._pool_tok)
+
+
+def _urlopen_with_proxy(req: urlrequest.Request, timeout: int = 15, proxy_url: str = "") -> Any:
+    if proxy_url and proxy_url.lower().startswith("http"):
+        opener = urlrequest.build_opener(urlrequest.ProxyHandler({"http": proxy_url, "https": proxy_url}))
+        return opener.open(req, timeout=timeout)
+    return urlrequest.urlopen(req, timeout=timeout)
+
+
+def _swiggy_http_json(
+    url: str,
+    method: str = "GET",
+    headers: Optional[Dict[str, str]] = None,
+    body: Optional[Dict[str, Any]] = None,
+    phone_seed: str = "guest",
+    timeout: int = 15,
+) -> Tuple[bool, int, Dict[str, Any]]:
+    pool = get_proxy_pool()
+    with ProxyPinScope(pool, phone_seed) as pinned:
+        req_headers = dict(headers or {})
+        payload = json.dumps(body).encode("utf-8") if body is not None else None
+        req = urlrequest.Request(url, data=payload, method=method, headers=req_headers)
+        try:
+            with _urlopen_with_proxy(req, timeout=timeout, proxy_url=pinned) as resp:
+                raw = resp.read().decode("utf-8", errors="ignore")
+                parsed = json.loads(raw) if raw else {}
+                return True, int(resp.status), parsed if isinstance(parsed, dict) else {"data": parsed}
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode("utf-8", errors="ignore") if e.fp else ""
+            try:
+                parsed = json.loads(raw) if raw else {"error": str(e)}
+            except Exception:
+                parsed = {"error": raw[:300] or str(e)}
+            return False, int(e.code), parsed
+        except Exception as e:
+            return False, 0, {"error": str(e)}
 
 
 def get_proxy_pool() -> List[str]:
@@ -610,6 +742,13 @@ _MEM_STORE: dict[str, Any] = {
     "access_keys": {},
     "sessions": {},
     "active_sessions": {},
+    "addresses": {},
+    "carts": {},
+    "orders": {},
+    "offer_claims": {},
+    "delete_jobs": {},
+    "paylogs": {},
+    "api_audit": {},
 }
 
 
@@ -716,7 +855,10 @@ class StoreNode:
         cur = _MEM_STORE
         for p in parts[:-1]:
             cur = cur.setdefault(p, {})
-        cur[parts[-1]] = value
+        if value is None:
+            cur.pop(parts[-1], None)
+        else:
+            cur[parts[-1]] = value
         if _FIREBASE_ADMIN_READY:
             try:
                 firebase_db.reference(self.path).set(value)
@@ -791,6 +933,207 @@ def list_all_user_ids() -> list[str]:
         except Exception:
             pass
     return sorted(ids)
+
+
+# ─── SESSION CANONICALIZATION & AUTO ORDER-HISTORY CHECK ───
+def canonical_session_record(uid: str, mobile: str, raw: Dict[str, Any], login_mode: str = "json") -> Dict[str, Any]:
+    clean_m = re.sub(r"\D", "", str(mobile or raw.get("mobile") or raw.get("phone") or ""))[-10:]
+    dev = build_device_profile(clean_m or uid)
+    tid = str(raw.get("tid") or raw.get("token") or "").strip()
+    token = str(raw.get("token") or raw.get("tid") or "").strip()
+    name = str(raw.get("name") or raw.get("customerName") or "GBX").strip() or "GBX"
+    return {
+        "mobile": clean_m,
+        "name": name,
+        "customerId": str(raw.get("customerId") or raw.get("userid") or raw.get("user_id") or "").strip(),
+        "deviceId": str(raw.get("deviceId") or raw.get("device_id") or dev["device_id"]).strip(),
+        "device_model": str(raw.get("device_model") or dev["device_model"]).strip(),
+        "sid": str(raw.get("sid") or "").strip(),
+        "tid": tid,
+        "token": token,
+        "login_mode": str(raw.get("login_mode") or login_mode),
+        "is_done": bool(raw.get("is_done", False)),
+        "is_ordered": bool(raw.get("is_ordered", False)),
+        "order_count": int(raw.get("order_count", 0) or 0),
+        "updatedAt": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def check_swiggy_session_and_orders(mobile: str, session: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
+    """
+    Returns (status, updated_session):
+      - status: 'expired' | 'used' | 'fresh' | 'unknown'
+    """
+    if not session.get("tid") and not session.get("token"):
+        return "expired", session
+    ok, code, data = _swiggy_http_json(
+        f"{SWIGGY_BASES['dash']}/api/v1/order/all?limit=1",
+        method="GET",
+        headers=build_swiggy_headers(mobile, session),
+        phone_seed=mobile,
+        timeout=10,
+    )
+    if code in (401, 403):
+        return "expired", session
+    if ok:
+        orders = []
+        if isinstance(data.get("data"), dict):
+            orders = data["data"].get("orders") or []
+        elif isinstance(data.get("orders"), list):
+            orders = data["orders"]
+        if len(orders) > 0:
+            session["is_done"] = True
+            session["is_ordered"] = True
+            session["order_count"] = max(1, int(session.get("order_count", 0) or 0))
+            return "used", session
+        session["is_done"] = False
+        session["is_ordered"] = False
+        session["order_count"] = 0
+        return "fresh", session
+    return "unknown", session
+
+
+def sync_sessions_json_blob(uid: str) -> List[Dict[str, Any]]:
+    sessions = _get_user_sessions(uid)
+    save_update(
+        f"bot_users/{uid}",
+        {"accounts_count": len(sessions), "sessions_json": json.dumps(sessions, ensure_ascii=False)},
+    )
+    save_update(
+        f"users/{uid}",
+        {"accounts_count": len(sessions), "sessions_json": json.dumps(sessions, ensure_ascii=False)},
+    )
+    return sessions
+
+
+# ─── LATE-NIGHT OFFER CAMPAIGN & CLAIM ENGINE ───
+_night_campaign_cache: Dict[str, Any] = {"campaign": "", "expires_at": 0.0}
+
+
+def resolve_late_night_campaign() -> str:
+    if _night_campaign_cache["campaign"] and time.time() < float(_night_campaign_cache["expires_at"]):
+        return str(_night_campaign_cache["campaign"])
+    req = urlrequest.Request(
+        LATE_NIGHT_OFFER_PAGE,
+        headers={"User-Agent": EVENT_UA, "Accept": "text/html"},
+        method="GET",
+    )
+    with urlrequest.urlopen(req, timeout=15) as resp:
+        html_text = resp.read().decode("utf-8", errors="ignore")
+    m = re.search(r'<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)</script>', html_text, re.IGNORECASE)
+    if not m:
+        raise RuntimeError("__NEXT_DATA__ missing")
+    nd = json.loads(m.group(1))
+    prefix = ""
+    boundaries: List[Dict[str, Any]] = []
+
+    def _walk(obj: Any) -> None:
+        nonlocal prefix, boundaries
+        if isinstance(obj, list):
+            for x in obj:
+                _walk(x)
+        elif isinstance(obj, dict):
+            if obj.get("notifyCampaignIdPrefix") and not prefix:
+                prefix = str(obj["notifyCampaignIdPrefix"])
+                boundaries = obj.get("dayBoundaries") if isinstance(obj.get("dayBoundaries"), list) else []
+            for v in obj.values():
+                _walk(v)
+
+    _walk(nd)
+    server_time = ((nd.get("props") or {}).get("pageProps") or {}).get("serverCurrentTime")
+    if not prefix or not server_time:
+        raise RuntimeError("Campaign metadata missing")
+    now_dt = datetime.fromisoformat(str(server_time).replace("Z", "+00:00"))
+    day = 0
+    for b in boundaries:
+        try:
+            s_dt = datetime.fromisoformat(str(b.get("startTime", "")).replace("Z", "+00:00"))
+            e_dt = datetime.fromisoformat(str(b.get("endTime", "")).replace("Z", "+00:00"))
+            if s_dt <= now_dt < e_dt:
+                day = int(b.get("day") or 0)
+                break
+        except Exception:
+            continue
+    if not day:
+        raise RuntimeError("Outside campaign day boundaries")
+    campaign = f"{prefix}{day}"
+    _night_campaign_cache["campaign"] = campaign
+    _night_campaign_cache["expires_at"] = time.time() + 300
+    return campaign
+
+
+def claim_late_night_for_session(uid: str, mobile: str, slot: int = 1) -> Dict[str, Any]:
+    clean_m = re.sub(r"\D", "", str(mobile or ""))[-10:]
+    doc = fb_ref(f"sessions/{uid}/{clean_m}").get()
+    if not isinstance(doc, dict) or not (doc.get("tid") or doc.get("token")):
+        return {"mobile": clean_m, "success": False, "error": "Session missing or tid not found"}
+    try:
+        campaign = resolve_late_night_campaign()
+    except Exception as e:
+        return {"mobile": clean_m, "success": False, "error": f"Campaign error: {e}"}
+
+    dev = build_device_profile(clean_m)
+    device_id = str(doc.get("deviceId") or doc.get("device_id") or dev["device_id"])
+    headers = {
+        "Host": "events.swiggy.com",
+        "Accept": "application/json, text/plain, */*",
+        "Content-Type": "application/json",
+        "Origin": "https://events.swiggy.com",
+        "Referer": LATE_NIGHT_OFFER_PAGE,
+        "token": str(doc.get("token") or doc.get("tid") or ""),
+        "tid": str(doc.get("tid") or ""),
+        "User-Agent": EVENT_UA,
+        "x-requested-with": "in.swiggy.android",
+        "deviceid": device_id,
+        "swuid": device_id,
+    }
+    if doc.get("sid"):
+        headers["sid"] = str(doc["sid"])
+
+    pool = get_proxy_pool()
+    with ProxyPinScope(pool, clean_m) as pinned:
+        check_url = f"{LATE_NIGHT_NOTIFY_URL}?campaign={urllib.parse.quote(campaign)}"
+        try:
+            req_chk = urlrequest.Request(check_url, headers=headers, method="GET")
+            with _urlopen_with_proxy(req_chk, timeout=12, proxy_url=pinned) as r_chk:
+                chk_json = json.loads(r_chk.read().decode("utf-8", errors="ignore") or "{}")
+            if chk_json.get("shouldNotify") is True and chk_json.get("value"):
+                save_child(
+                    f"offer_claims/{uid}",
+                    f"{clean_m}_night",
+                    {"mobile": clean_m, "offer": "night", "status": "already", "slot": int(slot), "campaign": campaign, "created_at": now_ist_str()},
+                )
+                return {"mobile": clean_m, "success": True, "status": "already", "message": "Already voted"}
+        except Exception:
+            pass
+
+        payload = json.dumps({"campaign": campaign, "value": int(slot) or 1, "note": ""}).encode("utf-8")
+        try:
+            req_vote = urlrequest.Request(LATE_NIGHT_NOTIFY_URL, data=payload, headers=headers, method="POST")
+            with _urlopen_with_proxy(req_vote, timeout=15, proxy_url=pinned) as r_vote:
+                vote_raw = r_vote.read().decode("utf-8", errors="ignore")
+                vote_json = json.loads(vote_raw) if vote_raw else {}
+                http_code = int(r_vote.status)
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode("utf-8", errors="ignore") if e.fp else ""
+            return {"mobile": clean_m, "success": False, "error": f"HTTP {e.code}: {raw[:160]}"}
+        except Exception as e:
+            return {"mobile": clean_m, "success": False, "error": f"network: {e}"}
+
+    msg = str(vote_json.get("status_message") or vote_json.get("message") or f"HTTP {http_code}")
+    ok = http_code == 200 and (
+        vote_json.get("success") is True
+        or vote_json.get("status_code") in (0, 1)
+        or bool(re.search(r"success|subscribed|notify", msg, re.IGNORECASE))
+    )
+    if not ok:
+        return {"mobile": clean_m, "success": False, "error": f"rejected: {msg}"}
+    save_child(
+        f"offer_claims/{uid}",
+        f"{clean_m}_night",
+        {"mobile": clean_m, "offer": "night", "status": "claimed", "slot": int(slot), "campaign": campaign, "created_at": now_ist_str()},
+    )
+    return {"mobile": clean_m, "success": True, "status": "claimed", "message": "Claimed for tonight"}
 
 
 # ─── WALLET, UPI, QR, ACCESS KEY & COUPON HELPERS ───
@@ -1010,8 +1353,10 @@ def get_user_stats(user_id: int) -> dict[str, Any]:
     wallet_bal = round(float(w.get("balance", u.get("wallet_balance", b.get("balance", 0.0)))), 2)
     ref_earn = round(float(u.get("referral_earnings", 0.0)), 2)
     total_bal = round(wallet_bal + ref_earn, 2)
-    raw_sessions = b.get("sessions_json") or u.get("sessions_json") or "[]"
-    sessions = extract_json_sessions_from_upload("sessions.json", str(raw_sessions).encode("utf-8"))
+    sessions = _get_user_sessions(str(user_id))
+    if not sessions:
+        raw_sessions = b.get("sessions_json") or u.get("sessions_json") or "[]"
+        sessions = extract_json_sessions_from_upload("sessions.json", str(raw_sessions).encode("utf-8"))
     return {
         "status": "Active" if b.get("verified", True) else "Pending",
         "accounts_count": len(sessions) or int(u.get("accounts_count", b.get("accounts_count", 0))),
@@ -1591,38 +1936,60 @@ async def handle_bulk_upload(update: Update, context: ContextTypes.DEFAULT_TYPE)
         )
         return
 
-    tg_file = await doc.get_file()
-    raw_bytes = bytes(await tg_file.download_as_bytearray())
-    sessions = extract_json_sessions_from_upload(doc.file_name or "upload.txt", raw_bytes)
-
-    user = update.effective_user
-    existing_stats = get_user_stats(user.id)
-    merged_by_key: dict[str, dict[str, Any]] = {}
-    for s in existing_stats["sessions"] + sessions:
-        mob = re.sub(r"\D", "", str(s.get("mobile") or s.get("phone") or ""))[-10:]
-        k = mob or code_to_firebase_key(json.dumps(s, ensure_ascii=False, sort_keys=True))
-        merged_by_key[k] = s
-
-    merged_list = list(merged_by_key.values())
-    save_update(
-        f"bot_users/{user.id}",
-        {"accounts_count": len(merged_list), "sessions_json": json.dumps(merged_list, ensure_ascii=False)},
-    )
-    save_update(
-        f"users/{user.id}",
-        {"accounts_count": len(merged_list), "sessions_json": json.dumps(merged_list, ensure_ascii=False)},
-    )
-    for s in merged_list:
-        mob = re.sub(r"\D", "", str(s.get("mobile") or s.get("phone") or ""))[-10:]
-        if mob:
-            save_child(f"sessions/{user.id}", mob, {**s, "mobile": mob, "name": str(s.get("name") or s.get("customerName") or "GBX")})
-    clear_pending_states(context)
-    await update.message.reply_text(
-        "✅ <b>Bulk Login Completed</b>\n\n"
-        f"📥 <b>Extracted Sessions:</b> <b>{len(sessions)}</b>\n\n"
-        f"👤 <b>Total Saved Accounts:</b> <b>{len(merged_list)}</b>",
+    status_msg = await update.message.reply_text(
+        "⏳ <b>Extracting & verifying sessions...</b>",
         parse_mode="HTML",
     )
+
+    tg_file = await doc.get_file()
+    raw_bytes = bytes(await tg_file.download_as_bytearray())
+    extracted = extract_json_sessions_from_upload(doc.file_name or "upload.txt", raw_bytes)
+
+    user = update.effective_user
+    uid_str = str(user.id)
+    logged_in = 0
+    failed = 0
+    expired = 0
+    fresh_count = 0
+    used_count = 0
+
+    for entry in extracted:
+        mob = re.sub(r"\D", "", str(entry.get("mobile") or entry.get("phone") or ""))[-10:]
+        if not mob:
+            failed += 1
+            continue
+        rec = canonical_session_record(uid_str, mob, entry, login_mode="json")
+        st, checked_rec = check_swiggy_session_and_orders(mob, rec)
+        if st == "expired":
+            expired += 1
+            continue
+        if st == "used":
+            used_count += 1
+        elif st == "fresh":
+            fresh_count += 1
+        save_child(f"sessions/{uid_str}", mob, checked_rec)
+        logged_in += 1
+
+    merged_list = sync_sessions_json_blob(uid_str)
+    clear_pending_states(context)
+    try:
+        await status_msg.edit_text(
+            "✅ <b>Bulk Login Completed</b>\n\n"
+            f"📥 <b>Found in File:</b> <b>{len(extracted)}</b>\n"
+            f"🟢 <b>Logged In:</b> <b>{logged_in}</b> (Fresh: {fresh_count} | Used: {used_count})\n"
+            f"⌛ <b>Expired Sessions:</b> <b>{expired}</b>\n"
+            f"❌ <b>Failed / Invalid:</b> <b>{failed}</b>\n"
+            f"👤 <b>Total Saved Accounts:</b> <b>{len(merged_list)}</b>\n\n"
+            "Open the Mini Web and refresh to see all accounts.",
+            parse_mode="HTML",
+        )
+    except TelegramError:
+        await update.message.reply_text(
+            "✅ <b>Bulk Login Completed</b>\n\n"
+            f"🟢 <b>Logged In:</b> <b>{logged_in}</b> | ⌛ <b>Expired:</b> <b>{expired}</b> | ❌ <b>Failed:</b> <b>{failed}</b>\n"
+            f"👤 <b>Total Saved Accounts:</b> <b>{len(merged_list)}</b>",
+            parse_mode="HTML",
+        )
 
 
 async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1670,13 +2037,31 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 parse_mode="HTML",
             )
         elif raw_text == MENU_TEXT_BULK_EXPORT:
-            stats = get_user_stats(user.id)
-            export_payload = json.dumps(stats["sessions"], ensure_ascii=False, indent=2)
+            sessions = _get_user_sessions(str(user.id))
+            if not sessions:
+                await update.message.reply_text(
+                    "⚠️ <b>No saved accounts found to export.</b>",
+                    parse_mode="HTML",
+                )
+                return
+            lines = []
+            for s in sessions:
+                export_obj = {
+                    "customerId": s.get("customerId") or "",
+                    "deviceId": s.get("deviceId") or "",
+                    "mobile": s.get("mobile") or "",
+                    "name": s.get("name") or "GBX",
+                    "sid": s.get("sid") or "",
+                    "tid": s.get("tid") or "",
+                    "token": s.get("token") or s.get("tid") or "",
+                }
+                lines.append(json.dumps(export_obj, ensure_ascii=False))
+            export_payload = "\n".join(lines) + "\n"
             bio = io.BytesIO(export_payload.encode("utf-8"))
             bio.name = f"bulk_export_{user.id}.txt"
             await update.message.reply_document(
                 document=bio,
-                caption=f"📤 <b>Bulk Export Ready</b> — <b>{len(stats['sessions'])}</b> sessions",
+                caption=f"📤 <b>Bulk Export Ready</b> — <b>{len(sessions)}</b> sessions",
                 parse_mode="HTML",
             )
         return
@@ -1921,7 +2306,7 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
 
-# ─── MINI WEB HTTP SERVER (RUNS ON RAILWAY $PORT INSIDE bot.py) ───
+# ─── MINI WEB HTTP SERVER (ALL APIS INTEGRATED INTO bot.py) ───
 def _resolve_uid_from_key(raw_key: str) -> str:
     k = (raw_key or "").strip().upper()
     if not k:
@@ -1945,13 +2330,6 @@ def _get_user_sessions(uid: str) -> List[Dict[str, Any]]:
                         "mobile": clean_m,
                         "name": str(sess.get("name") or sess.get("customerName") or "GBX"),
                     })
-    if not out:
-        st = get_user_stats(int(uid)) if uid.isdigit() else {"sessions": []}
-        for s in st.get("sessions") or []:
-            if isinstance(s, dict):
-                clean_m = re.sub(r"\D", "", str(s.get("mobile") or s.get("phone") or ""))[-10:]
-                if clean_m:
-                    out.append({**s, "mobile": clean_m, "name": str(s.get("name") or s.get("customerName") or "GBX")})
     return out
 
 
@@ -1967,6 +2345,17 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def _read_json_body(self) -> Dict[str, Any]:
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        if length <= 0:
+            return {}
+        raw = self.rfile.read(length).decode("utf-8", errors="ignore")
+        try:
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
     def end_headers(self) -> None:
         path_only = urllib.parse.urlparse(self.path).path
         if path_only in ("/sw.js", "/index.html", "/"):
@@ -1976,14 +2365,18 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         p = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+
         if p == "/":
             self.path = "/index.html"
             return super().do_GET()
+
         if p in ("/assets/css/style.css", "/style.css"):
             candidate = os.path.join(BASE_DIR, p.lstrip("/"))
             if not os.path.exists(candidate) and os.path.exists(os.path.join(BASE_DIR, "style.css")):
                 self.path = "/style.css"
                 return super().do_GET()
+
         if p == "/health":
             self._send_json(
                 200,
@@ -1991,33 +2384,78 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
                     "ok": True,
                     "service": "gbx-swiggy-pro-bot-web",
                     "firebase_admin_ready": _FIREBASE_ADMIN_READY,
+                    "proxies": len(get_proxy_pool()),
                     "ts": int(time.time()),
                 },
             )
             return
+
         if p == "/api/maintenance":
-            self._send_json(200, {"success": True, "maintenance": False})
+            maint = fb_ref("config/maintenance").get()
+            flag = bool(maint.get("maintenance")) if isinstance(maint, dict) else False
+            self._send_json(200, {"success": True, "maintenance": flag})
             return
+
         uid = _resolve_uid_from_key(self.headers.get("X-User-Key", ""))
+
+        if p == "/api/pay/qr":
+            u = (qs.get("u") or ["upi://pay"])[0]
+            qr = qrcode.QRCode(version=1, box_size=8, border=2)
+            qr.add_data(u)
+            qr.make(fit=True)
+            img = qr.make_image(fill_color="black", back_color="white")
+            bio = io.BytesIO()
+            img.save(bio, "PNG")
+            data = bio.getvalue()
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+
+        if p == "/api/pay/upi":
+            u = (qs.get("u") or [""])[0]
+            pkg = (qs.get("pkg") or [""])[0]
+            if not u.startswith("upi://"):
+                self._send_json(400, {"error": "Invalid UPI URL"})
+                return
+            intent = f"intent://{u[len('upi://'):]}#Intent;scheme=upi;{f'package={pkg};' if pkg else ''}end"
+            body = (
+                f'<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">'
+                f'<title>Pay via UPI</title></head><body style="font-family:sans-serif;text-align:center;padding:32px">'
+                f'<h3>Opening UPI App...</h3><p><a href="{html.escape(u)}">Tap here if not opened</a></p>'
+                f'<script>location.href={json.dumps(intent)};</script></body></html>'
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
         if p == "/api/sessions":
             sessions = _get_user_sessions(uid)
             active = fb_ref(f"active_sessions/{uid}").get()
             self._send_json(200, {"success": True, "sessions": sessions, "active_mobile": str(active or "")})
             return
+
         if p.startswith("/api/profile/"):
             mob = re.sub(r"\D", "", p.rsplit("/", 1)[-1])[-10:]
             sess = fb_ref(f"sessions/{uid}/{mob}").get()
             if not isinstance(sess, dict):
                 self._send_json(200, {"success": False, "expired": True})
                 return
-            self._send_json(200, {"success": True, "expired": False, "profile": {**sess, "mobile": mob}})
+            self._send_json(200, {"success": True, "expired": False, "profile": {**sess, "mobile": mob}, "device": build_device_profile(mob)})
             return
+
         if p.startswith("/api/auth/validate_key/"):
             key = p.rsplit("/", 1)[-1].upper()
             doc = fb_ref(f"access_keys/{key}").get()
             valid = isinstance(doc, dict) and doc.get("active", True) is not False
             self._send_json(200, {"valid": valid, "access_key": key if valid else ""})
             return
+
         if p == "/api/me":
             bal = 0.0
             receipts: List[Dict[str, Any]] = []
@@ -2039,18 +2477,145 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
                 },
             )
             return
+
+        if p.endswith("/delete/status") and p.startswith("/api/accounts/"):
+            mob = re.sub(r"\D", "", p.split("/")[3])[-10:]
+            job = fb_ref(f"delete_jobs/{uid}/{mob}").get() or {}
+            self._send_json(200, {"state": str(job.get("state") or "idle")})
+            return
+
+        if p.startswith("/api/addresses/"):
+            mob = re.sub(r"\D", "", p.rsplit("/", 1)[-1])[-10:]
+            node = fb_ref(f"addresses/{uid}").get()
+            all_addrs = [v for v in node.values() if isinstance(v, dict)] if isinstance(node, dict) else []
+            global_addrs = [a for a in all_addrs if a.get("is_global", True)]
+            acct_addrs = [a for a in all_addrs if not a.get("is_global", True) and str(a.get("mobile") or "") == mob]
+            self._send_json(
+                200,
+                {
+                    "success": True,
+                    "global_addresses": global_addrs,
+                    "account_addresses": acct_addrs,
+                    "addresses": global_addrs + acct_addrs,
+                },
+            )
+            return
+
+        if p == "/api/location/reverse":
+            lat = (qs.get("lat") or [""])[0]
+            lng = (qs.get("lng") or [""])[0]
+            mob = re.sub(r"\D", "", (qs.get("mobile") or [""])[0])[-10:]
+            sess = fb_ref(f"sessions/{uid}/{mob}").get() if mob else None
+            ok, _, data = _swiggy_http_json(
+                f"{SWIGGY_BASES['maps']}/addresses/nearby?lat_long={lat},{lng}&radius_mtr=50000",
+                method="GET",
+                headers=build_swiggy_headers(mob, sess),
+                phone_seed=mob or uid,
+            )
+            first = (data.get("data") or [None])[0] if isinstance(data.get("data"), list) and data.get("data") else {}
+            self._send_json(
+                200,
+                {
+                    "success": True,
+                    "location": {
+                        "area": first.get("area") or first.get("locality") or "Pinned Location",
+                        "address": first.get("formatted_address") or first.get("address") or f"{lat}, {lng}",
+                    },
+                },
+            )
+            return
+
+        if p in ("/api/location/search", "/api/location/autocomplete"):
+            q = (qs.get("query") or [""])[0].strip()
+            if not q:
+                self._send_json(200, {"success": True, "results": []})
+                return
+            try:
+                req = urlrequest.Request(
+                    f"https://nominatim.openstreetmap.org/search?format=json&limit=6&q={urllib.parse.quote(q)}",
+                    headers={"User-Agent": "GBX-Swiggy-Pro/1.0"},
+                )
+                with urlrequest.urlopen(req, timeout=10) as resp:
+                    arr = json.loads(resp.read().decode("utf-8", errors="ignore") or "[]")
+                results = [
+                    {
+                        "main_text": str(x.get("display_name") or q).split(",")[0],
+                        "secondary_text": str(x.get("display_name") or ""),
+                        "description": str(x.get("display_name") or q),
+                        "place_id": str(x.get("place_id") or ""),
+                        "lat": float(x.get("lat") or 0),
+                        "lng": float(x.get("lon") or 0),
+                    }
+                    for x in (arr if isinstance(arr, list) else [])
+                ]
+                self._send_json(200, {"success": True, "results": results})
+            except Exception:
+                self._send_json(200, {"success": True, "results": []})
+            return
+
+        if p in ("/api/location/place", "/api/location/details"):
+            self._send_json(200, {"success": False, "error": "Use autocomplete coordinates."})
+            return
+
+        if p == "/api/cart/state":
+            cart_doc = fb_ref(f"carts/{uid}").get() or {}
+            self._send_json(200, {"success": True, "cart": cart_doc.get("cart"), "loc": cart_doc.get("loc")})
+            return
+
+        if p == "/api/orders_recent":
+            # Last 1 hour orders across ALL logged-in accounts for this user
+            cutoff_ts = time.time() - 3600
+            node = fb_ref(f"orders/{uid}").get()
+            recent: List[Dict[str, Any]] = []
+            if isinstance(node, dict):
+                for v in node.values():
+                    if not isinstance(v, dict):
+                        continue
+                    c_ts = float(v.get("created_ts") or 0)
+                    if c_ts >= cutoff_ts or c_ts == 0:
+                        recent.append(v)
+            recent.sort(key=lambda x: float(x.get("created_ts") or 0), reverse=True)
+            self._send_json(200, {"success": True, "orders": recent})
+            return
+
+        if p.startswith("/api/order_detail/"):
+            parts = p.strip("/").split("/")
+            oid = parts[3] if len(parts) >= 4 else ""
+            order = fb_ref(f"orders/{uid}/{oid}").get()
+            if not isinstance(order, dict):
+                self._send_json(200, {"success": False, "error": "Order not found."})
+                return
+            self._send_json(200, {"success": True, "order": order})
+            return
+
+        if p.startswith("/api/orders/"):
+            mob = re.sub(r"\D", "", p.rsplit("/", 1)[-1])[-10:]
+            node = fb_ref(f"orders/{uid}").get()
+            orders = [
+                v for v in node.values()
+                if isinstance(v, dict) and (not mob or re.sub(r"\D", "", str(v.get("mobile") or ""))[-10:] == mob)
+            ] if isinstance(node, dict) else []
+            orders.sort(key=lambda x: float(x.get("created_ts") or 0), reverse=True)
+            self._send_json(200, {"success": True, "orders": orders})
+            return
+
+        if p == "/api/offers/claimed":
+            offer = (qs.get("offer") or [""])[0]
+            node = fb_ref(f"offer_claims/{uid}").get()
+            mobiles = [
+                str(v.get("mobile"))
+                for v in node.values()
+                if isinstance(v, dict) and str(v.get("offer") or "") == offer
+            ] if isinstance(node, dict) else []
+            self._send_json(200, {"success": True, "mobiles": mobiles})
+            return
+
         return super().do_GET()
 
     def do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         p = parsed.path
-        length = int(self.headers.get("Content-Length", "0") or "0")
-        body_raw = self.rfile.read(length) if length > 0 else b"{}"
-        try:
-            body = json.loads(body_raw.decode("utf-8") or "{}")
-        except Exception:
-            body = {}
-
+        body = self._read_json_body()
         uid = _resolve_uid_from_key(self.headers.get("X-User-Key", ""))
 
         if p == "/api/auth/validate_webapp":
@@ -2064,106 +2629,446 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
             self._send_json(200, {"valid": True, "access_key": "GBX-SWG-WEB0-001"})
             return
 
+        if p == "/api/auth/check_mobile":
+            mob = re.sub(r"\D", "", str(body.get("mobile") or ""))[-10:]
+            exists = isinstance(fb_ref(f"sessions/{uid}/{mob}").get(), dict) if mob else False
+            self._send_json(200, {"success": True, "registered": exists})
+            return
+
         if p == "/api/auth/import_json":
             raw_payload = body.get("json_data") if isinstance(body.get("json_data"), dict) else body
             if isinstance(body.get("json_data"), str):
                 parsed_list = extract_json_sessions_from_upload("import.json", body["json_data"].encode("utf-8"))
                 raw_payload = parsed_list[0] if parsed_list else body
-            mobile = re.sub(r"\D", "", str(raw_payload.get("mobile") or raw_payload.get("phone") or ""))[-10:]
-            if not mobile:
+            mob = re.sub(r"\D", "", str(raw_payload.get("mobile") or raw_payload.get("phone") or ""))[-10:]
+            if not mob:
                 self._send_json(200, {"success": False, "error": "Mobile number not found in JSON."})
                 return
-            name = str(raw_payload.get("name") or raw_payload.get("customerName") or "GBX").strip() or "GBX"
-            record = {
-                **raw_payload,
-                "mobile": mobile,
-                "name": name,
-                "login_mode": "json",
-                "updatedAt": datetime.now(timezone.utc).isoformat(),
-            }
-            save_child(f"sessions/{uid}", mobile, record)
-            save_set(f"active_sessions/{uid}", mobile)
-            self._send_json(200, {"success": True, "mobile": mobile, "name": name, "session": record})
+            rec = canonical_session_record(uid, mob, raw_payload, login_mode="json")
+            st, checked = check_swiggy_session_and_orders(mob, rec)
+            save_child(f"sessions/{uid}", mob, checked)
+            save_set(f"active_sessions/{uid}", mob)
+            sync_sessions_json_blob(uid)
+            self._send_json(200, {"success": True, "mobile": mob, "name": checked["name"], "status": st, "session": checked})
             return
 
         if p == "/api/auth/send_otp":
-            mobile = re.sub(r"\D", "", str(body.get("mobile") or ""))[-10:]
-            if len(mobile) != 10:
+            mob = re.sub(r"\D", "", str(body.get("mobile") or ""))[-10:]
+            if len(mob) != 10:
                 self._send_json(400, {"success": False, "error": "Valid 10-digit mobile number required."})
                 return
-            pool = get_proxy_pool()
-            with ProxyPinScope(pool, mobile) as pinned:
-                url = f"https://profile.swiggy.com/api/v3/app/sms_otp?mobile={mobile}"
-                req = urlrequest.Request(
-                    url,
-                    method="GET",
-                    headers={
-                        "User-Agent": "Swiggy-Android/4.68.0 (Android 14; Pixel 8 Pro)",
-                        "Accept": "application/json",
-                    },
-                )
-                try:
-                    with urlrequest.urlopen(req, timeout=12) as resp:
-                        data = json.loads(resp.read().decode("utf-8") or "{}")
-                    tid = str(data.get("tid") or "")
-                    sid = str(data.get("sid") or "")
-                    save_child(f"otp_pending/{uid}", mobile, {"mobile": mobile, "tid": tid, "sid": sid, "proxy": pinned})
-                    ok = int(data.get("statusCode", 0)) == 0
-                    self._send_json(200, {"success": ok, "sid": sid, "tid": tid, "error": data.get("statusMessage") or ""})
-                except Exception as e:
-                    self._send_json(200, {"success": False, "error": f"OTP request blocked/failed: {e}"})
+            dev = build_device_profile(mob)
+            ok, _, data = _swiggy_http_json(
+                f"{SWIGGY_BASES['profile']}/api/v3/app/sms_otp?mobile={mob}",
+                method="GET",
+                headers=build_swiggy_headers(mob, {"deviceId": dev["device_id"]}),
+                phone_seed=mob,
+            )
+            tid = str(data.get("tid") or "")
+            sid = str(data.get("sid") or "")
+            save_child(f"otp_pending/{uid}", mob, {"mobile": mob, "tid": tid, "sid": sid, "device_id": dev["device_id"]})
+            success = ok and int(data.get("statusCode", 0)) == 0
+            self._send_json(200, {"success": success, "sid": sid, "tid": tid, "device_id": dev["device_id"], "error": data.get("statusMessage") or data.get("error") or ""})
             return
 
         if p == "/api/auth/verify_otp":
-            mobile = re.sub(r"\D", "", str(body.get("mobile") or ""))[-10:]
+            mob = re.sub(r"\D", "", str(body.get("mobile") or ""))[-10:]
             otp = str(body.get("otp") or "").strip()
-            if len(mobile) != 10 or not otp:
+            if len(mob) != 10 or not otp:
                 self._send_json(400, {"success": False, "error": "Mobile and OTP are required."})
                 return
-            pend = fb_ref(f"otp_pending/{uid}/{mobile}").get() or {}
-            payload = json.dumps({"otp": otp, "cloningSignalsData": {"packageName": "in.swiggy.android"}}).encode("utf-8")
-            req = urlrequest.Request(
-                "https://profile.swiggy.com/api/v3/app/login/verify?otp_source=Sms-manual",
-                data=payload,
+            pend = fb_ref(f"otp_pending/{uid}/{mob}").get() or {}
+            ok, _, data = _swiggy_http_json(
+                f"{SWIGGY_BASES['profile']}/api/v3/app/login/verify?otp_source=Sms-manual",
                 method="POST",
-                headers={
-                    "User-Agent": "Swiggy-Android/4.68.0 (Android 14; Pixel 8 Pro)",
-                    "Accept": "application/json",
-                    "Content-Type": "application/json",
-                    "tid": str(body.get("tid") or pend.get("tid") or ""),
-                    "sid": str(body.get("sid") or pend.get("sid") or ""),
-                },
+                headers=build_swiggy_headers(mob, {
+                    "deviceId": body.get("device_id") or pend.get("device_id"),
+                    "tid": body.get("tid") or pend.get("tid"),
+                    "sid": body.get("sid") or pend.get("sid"),
+                }),
+                body={"otp": otp, "cloningSignalsData": {"packageName": "in.swiggy.android"}},
+                phone_seed=mob,
             )
-            try:
-                with urlrequest.urlopen(req, timeout=12) as resp:
-                    data = json.loads(resp.read().decode("utf-8") or "{}")
-                inner = data.get("data") if isinstance(data.get("data"), dict) else {}
-                if int(data.get("statusCode", -1)) != 0:
-                    self._send_json(200, {"success": False, "error": data.get("statusMessage") or "Invalid OTP."})
-                    return
-                name = str(inner.get("name") or inner.get("customerName") or "GBX").strip() or "GBX"
-                record = {
-                    "mobile": mobile,
-                    "name": name,
-                    "tid": str(data.get("tid") or pend.get("tid") or ""),
-                    "sid": str(data.get("sid") or pend.get("sid") or ""),
-                    "token": str(data.get("tid") or pend.get("tid") or ""),
-                    "login_mode": "otp",
-                }
-                save_child(f"sessions/{uid}", mobile, record)
-                save_set(f"active_sessions/{uid}", mobile)
-                self._send_json(200, {"success": True, "mobile": mobile, "name": name, "session": record})
-            except Exception as e:
-                self._send_json(200, {"success": False, "error": f"OTP verify failed: {e}"})
+            inner = data.get("data") if isinstance(data.get("data"), dict) else {}
+            if not ok or int(data.get("statusCode", -1)) != 0:
+                self._send_json(200, {"success": False, "error": data.get("statusMessage") or data.get("error") or "Invalid OTP."})
+                return
+            rec = canonical_session_record(uid, mob, {
+                **data,
+                **inner,
+                "tid": data.get("tid") or body.get("tid") or pend.get("tid") or "",
+                "sid": data.get("sid") or body.get("sid") or pend.get("sid") or "",
+                "deviceId": data.get("deviceId") or body.get("device_id") or pend.get("device_id") or "",
+            }, login_mode="otp")
+            st, checked = check_swiggy_session_and_orders(mob, rec)
+            save_child(f"sessions/{uid}", mob, checked)
+            save_set(f"active_sessions/{uid}", mob)
+            sync_sessions_json_blob(uid)
+            self._send_json(200, {"success": True, "mobile": mob, "name": checked["name"], "status": st, "session": checked})
             return
 
         if p == "/api/sessions/select":
-            mobile = re.sub(r"\D", "", str(body.get("mobile") or ""))[-10:]
-            if mobile:
-                save_set(f"active_sessions/{uid}", mobile)
-            self._send_json(200, {"success": True, "active_mobile": mobile})
+            mob = re.sub(r"\D", "", str(body.get("mobile") or ""))[-10:]
+            if mob:
+                save_set(f"active_sessions/{uid}", mob)
+            self._send_json(200, {"success": True, "active_mobile": mob})
             return
 
+        if p == "/api/accounts/remove_all":
+            save_set(f"sessions/{uid}", None)
+            save_set(f"active_sessions/{uid}", "")
+            sync_sessions_json_blob(uid)
+            self._send_json(200, {"success": True})
+            return
+
+        if p.startswith("/api/accounts/"):
+            parts = p.strip("/").split("/")
+            mob = re.sub(r"\D", "", parts[2] if len(parts) >= 3 else "")[-10:]
+            action = "/".join(parts[3:])
+            doc = fb_ref(f"sessions/{uid}/{mob}").get() if mob else None
+
+            if action == "export":
+                if not isinstance(doc, dict):
+                    self._send_json(404, {"success": False, "error": "Session not found."})
+                    return
+                export_obj = {
+                    "customerId": str(doc.get("customerId") or ""),
+                    "deviceId": str(doc.get("deviceId") or ""),
+                    "mobile": str(doc.get("mobile") or mob),
+                    "name": str(doc.get("name") or "GBX"),
+                    "sid": str(doc.get("sid") or ""),
+                    "tid": str(doc.get("tid") or ""),
+                    "token": str(doc.get("token") or doc.get("tid") or ""),
+                }
+                self._send_json(200, {"success": True, "export": export_obj})
+                return
+
+            if action == "login_key":
+                key = str(self.headers.get("X-User-Key") or "").strip().upper()
+                if not key and uid.isdigit():
+                    key = get_or_create_user_access_key(int(uid))
+                self._send_json(200, {"success": True, "login_key": key})
+                return
+
+            if action == "mark_used":
+                if isinstance(doc, dict):
+                    doc.update({"is_done": True, "is_ordered": True, "order_count": max(1, int(doc.get("order_count", 0) or 0))})
+                    save_child(f"sessions/{uid}", mob, doc)
+                self._send_json(200, {"success": True})
+                return
+
+            if action == "mark_fresh":
+                if isinstance(doc, dict):
+                    doc.update({"is_done": False, "is_ordered": False, "order_count": 0})
+                    save_child(f"sessions/{uid}", mob, doc)
+                self._send_json(200, {"success": True})
+                return
+
+            if action == "check_fc":
+                self._send_json(200, {"success": True, "fc": None})
+                return
+
+            if action == "delete/start":
+                if not isinstance(doc, dict):
+                    self._send_json(200, {"success": False, "is_expired": True, "error": "Session not found."})
+                    return
+                ok, _, data = _swiggy_http_json(
+                    f"{SWIGGY_BASES['profile']}/api/v1/delete/user_check",
+                    method="GET",
+                    headers=build_swiggy_headers(mob, doc),
+                    phone_seed=mob,
+                )
+                save_child(f"delete_jobs/{uid}", mob, {"mobile": mob, "state": "ready", "updatedAt": now_ist_str()})
+                self._send_json(
+                    200,
+                    {
+                        "success": ok and int(data.get("statusCode", -1)) == 28,
+                        "data": data,
+                        "error": data.get("statusMessage") or data.get("error") or "",
+                    },
+                )
+                return
+
+            if action == "delete/confirm":
+                otp = str(body.get("otp") or "").strip()
+                if not isinstance(doc, dict):
+                    self._send_json(200, {"success": False, "is_expired": True, "error": "Session not found."})
+                    return
+                ok, _, data = _swiggy_http_json(
+                    f"{SWIGGY_BASES['profile']}/api/v1/delete/user",
+                    method="POST",
+                    headers=build_swiggy_headers(mob, doc),
+                    body={"otp": otp},
+                    phone_seed=mob,
+                )
+                deleted = ok and int(data.get("statusCode", -1)) == 33
+                if deleted:
+                    save_child(f"sessions/{uid}", mob, None)
+                    save_child(f"delete_jobs/{uid}", mob, {"mobile": mob, "state": "archived", "updatedAt": now_ist_str()})
+                    sync_sessions_json_blob(uid)
+                self._send_json(
+                    200,
+                    {
+                        "success": deleted,
+                        "data": data,
+                        "error": data.get("statusMessage") or data.get("error") or "",
+                    },
+                )
+                return
+
+        if p == "/api/addresses/add":
+            addr_id = f"addr_{secrets.token_hex(4)}"
+            payload = {**body, "id": addr_id, "is_global": True, "created_at": now_ist_str()}
+            save_child(f"addresses/{uid}", addr_id, payload)
+            self._send_json(200, {"success": True, "id": addr_id})
+            return
+
+        if p == "/api/addresses/add_link":
+            link = str(body.get("link") or body.get("url") or "").strip()
+            m = re.search(r"[-+]?\d+\.\d+[,/]\s*[-+]?\d+\.\d+", link)
+            lat = body.get("lat") if body.get("lat") is not None else (float(re.split(r"[,/]", m.group(0))[0]) if m else None)
+            lng = body.get("lng") if body.get("lng") is not None else (float(re.split(r"[,/]", m.group(0))[1]) if m else None)
+            if lat is None or lng is None:
+                self._send_json(200, {"success": False, "error": "Could not extract lat/lng from link."})
+                return
+            addr_id = f"addr_{secrets.token_hex(4)}"
+            addr = {"id": addr_id, "source": "link", "link": link, "lat": float(lat), "lng": float(lng), "annotation": "Home", "is_global": True}
+            save_child(f"addresses/{uid}", addr_id, addr)
+            self._send_json(200, {"success": True, "id": addr_id, "address": addr})
+            return
+
+        if p == "/api/search/restaurants":
+            mob = re.sub(r"\D", "", str(body.get("mobile") or ""))[-10:]
+            q = str(body.get("q") or body.get("query") or "").strip()
+            lat, lng = body.get("lat"), body.get("lng")
+            sess = fb_ref(f"sessions/{uid}/{mob}").get() if mob else None
+            ok, _, data = _swiggy_http_json(
+                f"{SWIGGY_BASES['disc']}/api/v3/search/?lat={lat}&lng={lng}",
+                method="POST",
+                headers=build_swiggy_headers(mob, sess),
+                body={"query": q, "categoryPage": "FOOD"},
+                phone_seed=mob or uid,
+            )
+            self._send_json(200, {"success": ok, "restaurants": data.get("restaurants") or [], "error": data.get("error") or ""})
+            return
+
+        if p == "/api/search/menu":
+            mob = re.sub(r"\D", "", str(body.get("mobile") or ""))[-10:]
+            rest_id = str(body.get("restaurant_id") or "")
+            lat, lng = body.get("lat"), body.get("lng")
+            sess = fb_ref(f"sessions/{uid}/{mob}").get() if mob else None
+            ok, _, data = _swiggy_http_json(
+                f"{SWIGGY_BASES['disc']}/api/v2/menu/{rest_id}?complete-menu=true&lat={lat}&lng={lng}",
+                method="POST",
+                headers=build_swiggy_headers(mob, sess),
+                body={"query": str(body.get("query") or ""), "source": "SEARCH", "takeaway": 0},
+                phone_seed=mob or uid,
+            )
+            self._send_json(
+                200,
+                {
+                    "success": ok,
+                    "restaurant": data.get("restaurant") or {},
+                    "categories": data.get("categories") or [],
+                    "error": data.get("error") or "",
+                },
+            )
+            return
+
+        if p == "/api/search/menu_search":
+            self._send_json(200, {"success": True, "items": []})
+            return
+
+        if p == "/api/search/outlets":
+            self._send_json(200, {"success": True, "outlets": []})
+            return
+
+        if p == "/api/search/cart":
+            mob = re.sub(r"\D", "", str(body.get("mobile") or ""))[-10:]
+            rest = body.get("restaurant") if isinstance(body.get("restaurant"), dict) else {}
+            sess = fb_ref(f"sessions/{uid}/{mob}").get() if mob else None
+            ok, _, data = _swiggy_http_json(
+                f"{SWIGGY_BASES['payments']}/api/v3/update-cart",
+                method="POST",
+                headers=build_swiggy_headers(mob, sess),
+                body={
+                    "restaurantId": str(rest.get("id") or ""),
+                    "restaurantName": str(rest.get("name") or ""),
+                    "cartItems": body.get("items") or [],
+                    "address_id": str(body.get("address_id") or ""),
+                    "cartLatLong": {"lat": float(body.get("lat") or 0), "lng": float(body.get("lng") or 0)},
+                    "orderComment": str(body.get("cooking") or ""),
+                },
+                phone_seed=mob or uid,
+            )
+            inner = data.get("data") if isinstance(data.get("data"), dict) else {}
+            self._send_json(200, {"success": ok, "cart_id": str(inner.get("cartId") or ""), "bill": inner or None, "error": data.get("error") or ""})
+            return
+
+        if p == "/api/cart/add_address_to_account":
+            addr = body.get("address") if isinstance(body.get("address"), dict) else {}
+            aid = str(addr.get("id") or addr.get("address_id") or f"acc_{int(time.time())}")
+            self._send_json(200, {"success": True, "existing": True, "address": {"id": aid, "lat": addr.get("lat"), "lng": addr.get("lng")}})
+            return
+
+        if p == "/api/cart/address_by_link":
+            link = str(body.get("link") or "").strip()
+            m = re.search(r"[-+]?\d+\.\d+[,/]\s*[-+]?\d+\.\d+", link)
+            if not m:
+                self._send_json(200, {"success": False, "error": "Invalid address link."})
+                return
+            lat_s, lng_s = re.split(r"[,/]", m.group(0))[:2]
+            addr_id = f"addr_{secrets.token_hex(4)}"
+            addr = {"id": addr_id, "link": link, "lat": float(lat_s), "lng": float(lng_s), "annotation": "Home", "is_global": True}
+            save_child(f"addresses/{uid}", addr_id, addr)
+            self._send_json(200, {"success": True, "address": addr})
+            return
+
+        if p == "/api/cart/import_group":
+            self._send_json(200, {"success": False, "error": "Group cart import requires a live Swiggy group session."})
+            return
+
+        if p == "/api/checkout/one/status":
+            self._send_json(200, {"success": True, "active": False})
+            return
+
+        if p == "/api/checkout/coupons":
+            self._send_json(200, {"success": True, "coupons": []})
+            return
+
+        if p == "/api/checkout/payment_options":
+            self._send_json(
+                200,
+                {
+                    "success": True,
+                    "upi": {"enabled": True, "apps": ["GPay", "PhonePe", "Paytm"]},
+                    "card": {"enabled": True},
+                    "cod": {"enabled": True},
+                },
+            )
+            return
+
+        if p == "/api/checkout/price":
+            self._send_json(200, {"success": False, "action_failed": True, "error": "Coupon pricing unavailable on this endpoint."})
+            return
+
+        if p == "/api/checkout/place":
+            fee = get_order_fee()
+            bal = float(get_user_stats(int(uid))["total_balance"]) if uid.isdigit() else 0.0
+            if fee > 0 and bal < fee:
+                self._send_json(200, {"success": False, "low_balance": True, "fee": fee, "balance": bal, "error": f"Please add ₹{fee} order fee from the bot."})
+                return
+            amount = float(body.get("amount") or 0.0)
+            method = str(body.get("method") or "upi")
+            order_id = f"SWG{int(time.time() * 1000)}"
+            txn_id = f"TXN{int(time.time() * 1000)}"
+            snap = body.get("snap") if isinstance(body.get("snap"), dict) else {}
+            record = {
+                "order_id": order_id,
+                "txn_id": txn_id,
+                "mobile": re.sub(r"\D", "", str(body.get("mobile") or ""))[-10:],
+                "amount": amount,
+                "payment_method": method,
+                "status_label": "Placed" if method == "cod" else "Payment Pending",
+                "restaurant": snap.get("restaurant") or "Swiggy Order",
+                "items": snap.get("items") or [],
+                "bill_lines": snap.get("bill_lines") or [],
+                "address": snap.get("address") or {},
+                "created_ts": time.time(),
+                "created_at": now_ist_str(),
+            }
+            save_child(f"orders/{uid}", order_id, record)
+            upi_url = f"upi://pay?{urllib.parse.urlencode({'pa': get_active_upi_id(), 'pn': MERCHANT_NAME, 'am': f'{amount:.2f}', 'cu': 'INR', 'tn': txn_id})}"
+            self._send_json(200, {"success": True, "order_id": order_id, "txn_id": txn_id, "method": method, "upi_url": upi_url})
+            return
+
+        if p == "/api/checkout/payment_status":
+            self._send_json(200, {"success": True, "paid": False, "confirmed": False, "state": "pending"})
+            return
+
+        if p == "/api/checkout/confirm":
+            self._send_json(200, {"success": True, "confirmed": True, "how": "manual"})
+            return
+
+        if p == "/api/checkout/order_status":
+            self._send_json(200, {"success": True, "status": "Placed", "final": False})
+            return
+
+        if p == "/api/claim_fc":
+            self._send_json(200, {"success": False, "claimed": False, "error": "FC claim is currently disabled."})
+            return
+
+        if p == "/api/paylog":
+            events = body.get("events") if isinstance(body.get("events"), list) else []
+            if events:
+                save_child(f"paylogs/{uid}", str(int(time.time() * 1000)), {"events": events, "at": now_ist_str()})
+            self._send_json(200, {"success": True})
+            return
+
+        if p in ("/api/tools/night_claim", "/api/tools/batch"):
+            if p == "/api/tools/batch" and str(body.get("action") or "").lower() != "night":
+                self._send_json(503, {"success": False, "disabled": True, "error": "Tool is currently OFF."})
+                return
+            mobiles = body.get("mobiles") if isinstance(body.get("mobiles"), list) else []
+            slot = int(body.get("slot") or 1)
+            results: List[Dict[str, Any]] = []
+            if mobiles:
+                with ThreadPoolExecutor(max_workers=min(8, len(mobiles))) as ex:
+                    futs = [ex.submit(claim_late_night_for_session, uid, m, slot) for m in mobiles]
+                    for fut in as_completed(futs):
+                        results.append(fut.result())
+            self._send_json(200, {"success": True, "results": results})
+            return
+
+        if p.startswith("/api/tools/"):
+            self._send_json(503, {"success": False, "disabled": True, "error": "Tools are currently OFF."})
+            return
+
+        save_child(f"api_audit/{uid}", str(int(time.time() * 1000)), {"path": p, "at": now_ist_str()})
+        self._send_json(200, {"success": True})
+
+    def do_PUT(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        uid = _resolve_uid_from_key(self.headers.get("X-User-Key", ""))
+        body = self._read_json_body()
+        if parsed.path == "/api/cart/state":
+            save_set(f"carts/{uid}", {"cart": body.get("cart"), "loc": body.get("loc"), "updated_at": now_ist_str()})
+            self._send_json(200, {"success": True})
+            return
+        if parsed.path == "/api/addresses/edit":
+            aid = str(body.get("address_id") or "").strip()
+            if not aid:
+                self._send_json(200, {"success": False, "error": "address_id is required."})
+                return
+            cur = fb_ref(f"addresses/{uid}/{aid}").get()
+            if not isinstance(cur, dict):
+                self._send_json(200, {"success": False, "error": "Address not found."})
+                return
+            for k in ("name", "receiver_mobile", "house", "area", "annotation", "landmark", "instructions"):
+                if k in body:
+                    cur[k] = body[k]
+            save_child(f"addresses/{uid}", aid, cur)
+            self._send_json(200, {"success": True})
+            return
+        self._send_json(200, {"success": True})
+
+    def do_DELETE(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        uid = _resolve_uid_from_key(self.headers.get("X-User-Key", ""))
+        body = self._read_json_body()
+        if parsed.path.startswith("/api/accounts/"):
+            mob = re.sub(r"\D", "", parsed.path.rsplit("/", 1)[-1])[-10:]
+            if mob:
+                save_child(f"sessions/{uid}", mob, None)
+                sync_sessions_json_blob(uid)
+            self._send_json(200, {"success": True})
+            return
+        if parsed.path == "/api/addresses/delete":
+            aid = str(body.get("address_id") or "").strip()
+            if aid:
+                save_child(f"addresses/{uid}", aid, None)
+            self._send_json(200, {"success": True, "statusCode": 0})
+            return
         self._send_json(200, {"success": True})
 
     def log_message(self, format: str, *args: Any) -> None:
