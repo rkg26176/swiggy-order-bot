@@ -2490,6 +2490,37 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
             all_addrs = [v for v in node.values() if isinstance(v, dict)] if isinstance(node, dict) else []
             global_addrs = [a for a in all_addrs if a.get("is_global", True)]
             acct_addrs = [a for a in all_addrs if not a.get("is_global", True) and str(a.get("mobile") or "") == mob]
+
+            if mob:
+                sess = fb_ref(f"sessions/{uid}/{mob}").get()
+                if isinstance(sess, dict) and (sess.get("tid") or sess.get("token")):
+                    ok, _, data = _swiggy_http_json(
+                        f"{SWIGGY_BASES['profile']}/api/v3/app/address",
+                        method="GET",
+                        headers=build_swiggy_headers(mob, sess),
+                        phone_seed=mob,
+                    )
+                    if ok:
+                        raw_list = data.get("data") if isinstance(data.get("data"), list) else []
+                        if not raw_list and isinstance(data.get("data"), dict):
+                            raw_list = data["data"].get("addresses") or []
+                        for item in raw_list:
+                            if not isinstance(item, dict):
+                                continue
+                            aid = str(item.get("id") or item.get("address_id") or "")
+                            if aid and not any(str(x.get("id") or "") == aid for x in acct_addrs):
+                                acct_addrs.append({
+                                    "id": aid,
+                                    "mobile": mob,
+                                    "is_global": False,
+                                    "source": "swiggy",
+                                    "annotation": item.get("annotation") or item.get("name") or "Saved",
+                                    "address": item.get("address") or item.get("formatted_address") or "",
+                                    "area": item.get("area") or "",
+                                    "lat": item.get("lat"),
+                                    "lng": item.get("lng"),
+                                })
+
             self._send_json(
                 200,
                 {
@@ -2506,20 +2537,46 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
             lng = (qs.get("lng") or [""])[0]
             mob = re.sub(r"\D", "", (qs.get("mobile") or [""])[0])[-10:]
             sess = fb_ref(f"sessions/{uid}/{mob}").get() if mob else None
+            area = ""
+            full_addr = ""
             ok, _, data = _swiggy_http_json(
                 f"{SWIGGY_BASES['maps']}/addresses/nearby?lat_long={lat},{lng}&radius_mtr=50000",
                 method="GET",
                 headers=build_swiggy_headers(mob, sess),
                 phone_seed=mob or uid,
             )
-            first = (data.get("data") or [None])[0] if isinstance(data.get("data"), list) and data.get("data") else {}
+            if ok and isinstance(data.get("data"), list) and data["data"]:
+                first = data["data"][0] or {}
+                area = str(first.get("area") or first.get("locality") or "").strip()
+                full_addr = str(first.get("formatted_address") or first.get("address") or "").strip()
+            if not area and lat and lng:
+                try:
+                    req = urlrequest.Request(
+                        f"https://nominatim.openstreetmap.org/reverse?format=json&lat={lat}&lon={lng}",
+                        headers={"User-Agent": "GBX-Swiggy-Pro/1.0"},
+                    )
+                    with urlrequest.urlopen(req, timeout=8) as resp:
+                        nom = json.loads(resp.read().decode("utf-8", errors="ignore") or "{}")
+                    addr_obj = nom.get("address") if isinstance(nom.get("address"), dict) else {}
+                    area = str(
+                        addr_obj.get("suburb")
+                        or addr_obj.get("neighbourhood")
+                        or addr_obj.get("city_district")
+                        or addr_obj.get("city")
+                        or addr_obj.get("town")
+                        or ""
+                    ).strip()
+                    full_addr = str(nom.get("display_name") or "").strip()
+                except Exception:
+                    pass
+            place_name = area or (full_addr.split(",")[0].strip() if full_addr else "Current Location")
             self._send_json(
                 200,
                 {
                     "success": True,
                     "location": {
-                        "area": first.get("area") or first.get("locality") or "Pinned Location",
-                        "address": first.get("formatted_address") or first.get("address") or f"{lat}, {lng}",
+                        "area": place_name,
+                        "address": full_addr or place_name,
                     },
                 },
             )
@@ -2595,6 +2652,40 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
                 v for v in node.values()
                 if isinstance(v, dict) and (not mob or re.sub(r"\D", "", str(v.get("mobile") or ""))[-10:] == mob)
             ] if isinstance(node, dict) else []
+
+            if mob:
+                sess = fb_ref(f"sessions/{uid}/{mob}").get()
+                if isinstance(sess, dict) and (sess.get("tid") or sess.get("token")):
+                    ok, _, data = _swiggy_http_json(
+                        f"{SWIGGY_BASES['dash']}/api/v1/order/all?limit=20",
+                        method="GET",
+                        headers=build_swiggy_headers(mob, sess),
+                        phone_seed=mob,
+                    )
+                    if ok:
+                        live_list = []
+                        if isinstance(data.get("data"), dict):
+                            live_list = data["data"].get("orders") or []
+                        elif isinstance(data.get("orders"), list):
+                            live_list = data["orders"]
+                        seen_ids = {str(o.get("order_id") or "") for o in orders}
+                        for lo in live_list:
+                            if not isinstance(lo, dict):
+                                continue
+                            oid = str(lo.get("order_id") or lo.get("id") or "")
+                            if oid and oid not in seen_ids:
+                                seen_ids.add(oid)
+                                orders.append({
+                                    "order_id": oid,
+                                    "mobile": mob,
+                                    "restaurant": lo.get("restaurant_name") or (lo.get("restaurant") or {}).get("name") or "Swiggy Order",
+                                    "amount": lo.get("order_total") or lo.get("net_total") or 0,
+                                    "status_label": lo.get("order_status") or lo.get("delivery_status") or "Placed",
+                                    "created_at": str(lo.get("order_time") or lo.get("created_at") or ""),
+                                    "created_ts": 0,
+                                    "source": "swiggy_live",
+                                })
+
             orders.sort(key=lambda x: float(x.get("created_ts") or 0), reverse=True)
             self._send_json(200, {"success": True, "orders": orders})
             return
@@ -2772,19 +2863,27 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
                 if not isinstance(doc, dict):
                     self._send_json(200, {"success": False, "is_expired": True, "error": "Session not found."})
                     return
-                ok, _, data = _swiggy_http_json(
+                ok, code, data = _swiggy_http_json(
                     f"{SWIGGY_BASES['profile']}/api/v1/delete/user_check",
                     method="GET",
                     headers=build_swiggy_headers(mob, doc),
                     phone_seed=mob,
                 )
-                save_child(f"delete_jobs/{uid}", mob, {"mobile": mob, "state": "ready", "updatedAt": now_ist_str()})
+                sc = int(data.get("statusCode", -1)) if isinstance(data, dict) else -1
+                is_ready = ok and sc in (0, 28)
+                save_child(f"delete_jobs/{uid}", mob, {
+                    "mobile": mob,
+                    "state": "ready" if is_ready else "error",
+                    "code": sc,
+                    "updatedAt": now_ist_str(),
+                })
                 self._send_json(
                     200,
                     {
-                        "success": ok and int(data.get("statusCode", -1)) == 28,
+                        "success": is_ready,
+                        "statusCode": sc,
                         "data": data,
-                        "error": data.get("statusMessage") or data.get("error") or "",
+                        "error": (data.get("statusMessage") or data.get("error") or ("" if is_ready else f"Swiggy HTTP {code}")),
                     },
                 )
                 return
@@ -2794,14 +2893,15 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
                 if not isinstance(doc, dict):
                     self._send_json(200, {"success": False, "is_expired": True, "error": "Session not found."})
                     return
-                ok, _, data = _swiggy_http_json(
+                ok, code, data = _swiggy_http_json(
                     f"{SWIGGY_BASES['profile']}/api/v1/delete/user",
                     method="POST",
                     headers=build_swiggy_headers(mob, doc),
                     body={"otp": otp},
                     phone_seed=mob,
                 )
-                deleted = ok and int(data.get("statusCode", -1)) == 33
+                sc = int(data.get("statusCode", -1)) if isinstance(data, dict) else -1
+                deleted = ok and sc in (0, 33)
                 if deleted:
                     save_child(f"sessions/{uid}", mob, None)
                     save_child(f"delete_jobs/{uid}", mob, {"mobile": mob, "state": "archived", "updatedAt": now_ist_str()})
@@ -2810,8 +2910,9 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
                     200,
                     {
                         "success": deleted,
+                        "statusCode": sc,
                         "data": data,
-                        "error": data.get("statusMessage") or data.get("error") or "",
+                        "error": (data.get("statusMessage") or data.get("error") or ("" if deleted else f"Swiggy HTTP {code}")),
                     },
                 )
                 return
@@ -2842,14 +2943,28 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
             q = str(body.get("q") or body.get("query") or "").strip()
             lat, lng = body.get("lat"), body.get("lng")
             sess = fb_ref(f"sessions/{uid}/{mob}").get() if mob else None
-            ok, _, data = _swiggy_http_json(
+            ok, code, data = _swiggy_http_json(
                 f"{SWIGGY_BASES['disc']}/api/v3/search/?lat={lat}&lng={lng}",
                 method="POST",
                 headers=build_swiggy_headers(mob, sess),
                 body={"query": q, "categoryPage": "FOOD"},
                 phone_seed=mob or uid,
             )
-            self._send_json(200, {"success": ok, "restaurants": data.get("restaurants") or [], "error": data.get("error") or ""})
+            if not ok or code == 404:
+                dapi_url = (
+                    f"https://www.swiggy.com/dapi/restaurants/search/v3"
+                    f"?lat={lat}&lng={lng}&str={urllib.parse.quote(q)}&trackingId=undefined&submitAction=ENTER"
+                )
+                ok, code, data = _swiggy_http_json(
+                    dapi_url,
+                    method="GET",
+                    headers=build_swiggy_headers(mob, sess),
+                    phone_seed=mob or uid,
+                )
+            rests = data.get("restaurants") or []
+            if not rests and isinstance(data.get("data"), dict):
+                rests = data["data"].get("restaurants") or []
+            self._send_json(200, {"success": ok, "restaurants": rests, "error": data.get("error") or ("" if ok else f"Search failed ({code})")})
             return
 
         if p == "/api/search/menu":
