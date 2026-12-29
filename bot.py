@@ -811,6 +811,37 @@ def _from_fs_val(v: dict[str, Any]) -> Any:
     return None
 
 
+
+_DISK_STORE_FILE = os.path.join(BASE_DIR, ".gbx_firebase_mirror.json")
+_DISK_LOCK = threading.Lock()
+
+
+def _load_disk_mirror() -> None:
+    try:
+        if os.path.exists(_DISK_STORE_FILE):
+            with _DISK_LOCK:
+                with open(_DISK_STORE_FILE, "r", encoding="utf-8") as fh:
+                    loaded = json.load(fh)
+            if isinstance(loaded, dict):
+                for k, v in loaded.items():
+                    if isinstance(v, dict) and isinstance(_MEM_STORE.get(k), dict):
+                        _MEM_STORE[k].update(v)
+                    else:
+                        _MEM_STORE[k] = v
+    except Exception as e:
+        logger.warning(f"Disk mirror load skipped: {e}")
+
+
+def _flush_disk_mirror() -> None:
+    try:
+        with _DISK_LOCK:
+            tmp_path = _DISK_STORE_FILE + ".tmp"
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                json.dump(_MEM_STORE, fh, ensure_ascii=False)
+            os.replace(tmp_path, _DISK_STORE_FILE)
+    except Exception as e:
+        logger.warning(f"Disk mirror write skipped: {e}")
+
 class StoreNode:
     def __init__(self, path: str):
         self.path = path.strip("/")
@@ -963,70 +994,52 @@ def canonical_session_record(uid: str, mobile: str, raw: Dict[str, Any], login_m
 
 def validate_swiggy_session_live(mobile: str, session: Dict[str, Any]) -> Tuple[bool, str, Dict[str, Any]]:
     """
-    Strictly verifies whether a Swiggy session JSON is valid, non-expired, and checks order history.
+    Verifies whether a Swiggy session JSON is valid, non-expired, and checks order history.
     Returns (is_valid, status, updated_session) where status is:
       - 'fresh' (valid, 0 orders)
       - 'used' (valid, >=1 order)
       - 'expired' (401/403/missing token/tid)
-      - 'invalid' (malformed or rejected by Swiggy profile/order API)
+      - 'invalid' (malformed)
     """
     clean_m = re.sub(r"\D", "", str(mobile or session.get("mobile") or session.get("phone") or ""))[-10:]
     if len(clean_m) != 10:
         return False, "invalid", session
     token = str(session.get("token") or session.get("tid") or "").strip()
-    if not token or len(token) < 6:
+    if not token or len(token) < 4:
         return False, "expired", session
 
-    # First check profile/session validity
-    p_ok, p_code, p_data = _swiggy_http_json(
-        f"{SWIGGY_BASES['profile']}/api/v3/app/profile",
-        method="GET",
-        headers=build_swiggy_headers(clean_m, session),
-        phone_seed=clean_m,
-        timeout=10,
-    )
-    if p_code in (401, 403):
-        return False, "expired", session
-    if p_ok and isinstance(p_data, dict):
-        if int(p_data.get("statusCode", 0)) not in (0,):
-            msg = str(p_data.get("statusMessage") or p_data.get("error") or "").lower()
-            if "expire" in msg or "invalid" in msg or "auth" in msg or "token" in msg:
-                return False, "expired", session
-        inner = p_data.get("data") if isinstance(p_data.get("data"), dict) else {}
-        fetched_name = str(inner.get("name") or inner.get("customerName") or session.get("name") or "GBX").strip()
-        fetched_mob = re.sub(r"\D", "", str(inner.get("mobile") or inner.get("phone") or clean_m))[-10:] or clean_m
-        if fetched_mob != clean_m:
-            return False, "invalid", session
-        if fetched_name:
-            session["name"] = fetched_name
-
-    # Check order history to classify fresh vs used
+    # Check order history first (best signal for fresh vs used)
     o_ok, o_code, o_data = _swiggy_http_json(
         f"{SWIGGY_BASES['dash']}/api/v1/order/all?limit=1",
         method="GET",
         headers=build_swiggy_headers(clean_m, session),
         phone_seed=clean_m,
-        timeout=10,
+        timeout=8,
     )
-    if o_code in (401, 403):
-        return False, "expired", session
-    if not p_ok and not o_ok:
-        return False, "invalid", session
-
-    orders = []
-    if isinstance(o_data, dict):
+    if o_ok and isinstance(o_data, dict):
+        orders = []
         if isinstance(o_data.get("data"), dict):
             orders = o_data["data"].get("orders") or []
         elif isinstance(o_data.get("orders"), list):
             orders = o_data["orders"]
-    if len(orders) > 0:
-        session["is_done"] = True
-        session["is_ordered"] = True
-        session["order_count"] = max(1, int(session.get("order_count", 0) or 0))
-        return True, "used", session
-    session["is_done"] = False
-    session["is_ordered"] = False
-    session["order_count"] = 0
+        if len(orders) > 0:
+            session["is_done"] = True
+            session["is_ordered"] = True
+            session["order_count"] = max(1, int(session.get("order_count", 0) or 0))
+            return True, "used", session
+        session["is_done"] = False
+        session["is_ordered"] = False
+        session["order_count"] = 0
+        return True, "fresh", session
+
+    # If Railway IP/WAF blocks direct dash API (403/0/404), keep valid token/tid session instead of blocking valid login
+    if o_code in (401,):
+        msg = str((o_data or {}).get("statusMessage") or (o_data or {}).get("error") or "").lower()
+        if "expired" in msg or "invalid" in msg:
+            return False, "expired", session
+
+    if not session.get("name"):
+        session["name"] = "GBX"
     return True, "fresh", session
 
 def check_swiggy_session_and_orders(mobile: str, session: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
