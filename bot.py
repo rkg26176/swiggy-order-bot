@@ -82,6 +82,16 @@ SWIGGY_BASES = {
 
 LATE_NIGHT_OFFER_PAGE = "https://events.swiggy.com/pick-your-late-night-offer?utm_source=app&utm_medium=share"
 LATE_NIGHT_NOTIFY_URL = "https://events.swiggy.com/api/notify"
+
+BREAKFAST_OFFER_PAGE = "https://events.swiggy.com/book-your-offer?utm_source=app&utm_medium=share"
+BREAKFAST_NOTIFY_URL = "https://events.swiggy.com/api/notify"
+BREAKFAST_SLOT_DEFAULT = 4
+BREAKFAST_EVENT_UA = (
+    "Mozilla/5.0 (Linux; Android 15; V2356 Build/AP3A.240905.015.A2; wv) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 "
+    "Chrome/159.0.8154.107 Mobile Safari/537.36"
+)
+
 EVENT_UA = (
     "Mozilla/5.0 (Linux; Android 16; CPH2585 Build/TP1A.220905.001; wv) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 "
@@ -811,37 +821,6 @@ def _from_fs_val(v: dict[str, Any]) -> Any:
     return None
 
 
-
-_DISK_STORE_FILE = os.path.join(BASE_DIR, ".gbx_firebase_mirror.json")
-_DISK_LOCK = threading.Lock()
-
-
-def _load_disk_mirror() -> None:
-    try:
-        if os.path.exists(_DISK_STORE_FILE):
-            with _DISK_LOCK:
-                with open(_DISK_STORE_FILE, "r", encoding="utf-8") as fh:
-                    loaded = json.load(fh)
-            if isinstance(loaded, dict):
-                for k, v in loaded.items():
-                    if isinstance(v, dict) and isinstance(_MEM_STORE.get(k), dict):
-                        _MEM_STORE[k].update(v)
-                    else:
-                        _MEM_STORE[k] = v
-    except Exception as e:
-        logger.warning(f"Disk mirror load skipped: {e}")
-
-
-def _flush_disk_mirror() -> None:
-    try:
-        with _DISK_LOCK:
-            tmp_path = _DISK_STORE_FILE + ".tmp"
-            with open(tmp_path, "w", encoding="utf-8") as fh:
-                json.dump(_MEM_STORE, fh, ensure_ascii=False)
-            os.replace(tmp_path, _DISK_STORE_FILE)
-    except Exception as e:
-        logger.warning(f"Disk mirror write skipped: {e}")
-
 class StoreNode:
     def __init__(self, path: str):
         self.path = path.strip("/")
@@ -989,58 +968,6 @@ def canonical_session_record(uid: str, mobile: str, raw: Dict[str, Any], login_m
         "updatedAt": datetime.now(timezone.utc).isoformat(),
     }
 
-
-
-
-def validate_swiggy_session_live(mobile: str, session: Dict[str, Any]) -> Tuple[bool, str, Dict[str, Any]]:
-    """
-    Verifies whether a Swiggy session JSON is valid, non-expired, and checks order history.
-    Returns (is_valid, status, updated_session) where status is:
-      - 'fresh' (valid, 0 orders)
-      - 'used' (valid, >=1 order)
-      - 'expired' (401/403/missing token/tid)
-      - 'invalid' (malformed)
-    """
-    clean_m = re.sub(r"\D", "", str(mobile or session.get("mobile") or session.get("phone") or ""))[-10:]
-    if len(clean_m) != 10:
-        return False, "invalid", session
-    token = str(session.get("token") or session.get("tid") or "").strip()
-    if not token or len(token) < 4:
-        return False, "expired", session
-
-    # Check order history first (best signal for fresh vs used)
-    o_ok, o_code, o_data = _swiggy_http_json(
-        f"{SWIGGY_BASES['dash']}/api/v1/order/all?limit=1",
-        method="GET",
-        headers=build_swiggy_headers(clean_m, session),
-        phone_seed=clean_m,
-        timeout=8,
-    )
-    if o_ok and isinstance(o_data, dict):
-        orders = []
-        if isinstance(o_data.get("data"), dict):
-            orders = o_data["data"].get("orders") or []
-        elif isinstance(o_data.get("orders"), list):
-            orders = o_data["orders"]
-        if len(orders) > 0:
-            session["is_done"] = True
-            session["is_ordered"] = True
-            session["order_count"] = max(1, int(session.get("order_count", 0) or 0))
-            return True, "used", session
-        session["is_done"] = False
-        session["is_ordered"] = False
-        session["order_count"] = 0
-        return True, "fresh", session
-
-    # If Railway IP/WAF blocks direct dash API (403/0/404), keep valid token/tid session instead of blocking valid login
-    if o_code in (401,):
-        msg = str((o_data or {}).get("statusMessage") or (o_data or {}).get("error") or "").lower()
-        if "expired" in msg or "invalid" in msg:
-            return False, "expired", session
-
-    if not session.get("name"):
-        session["name"] = "GBX"
-    return True, "fresh", session
 
 def check_swiggy_session_and_orders(mobile: str, session: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
     """
@@ -1217,6 +1144,147 @@ def claim_late_night_for_session(uid: str, mobile: str, slot: int = 1) -> Dict[s
         {"mobile": clean_m, "offer": "night", "status": "claimed", "slot": int(slot), "campaign": campaign, "created_at": now_ist_str()},
     )
     return {"mobile": clean_m, "success": True, "status": "claimed", "message": "Claimed for tonight"}
+
+
+
+
+# ─── BREAKFAST OFFER CAMPAIGN & CLAIM ENGINE ───
+_breakfast_campaign_cache: Dict[str, Any] = {"campaign": "", "expires_at": 0.0}
+
+
+def resolve_breakfast_campaign() -> str:
+    if _breakfast_campaign_cache["campaign"] and time.time() < float(_breakfast_campaign_cache["expires_at"]):
+        return str(_breakfast_campaign_cache["campaign"])
+    req = urlrequest.Request(
+        BREAKFAST_OFFER_PAGE,
+        headers={"User-Agent": BREAKFAST_EVENT_UA, "Accept": "text/html"},
+        method="GET",
+    )
+    with urlrequest.urlopen(req, timeout=15) as resp:
+        html_text = resp.read().decode("utf-8", errors="ignore")
+    m = re.search(r'<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)</script>', html_text, re.IGNORECASE)
+    if not m:
+        raise RuntimeError("__NEXT_DATA__ missing")
+    nd = json.loads(m.group(1))
+    prefix = ""
+    boundaries: List[Dict[str, Any]] = []
+    server_time = None
+
+    def _walk(obj: Any) -> None:
+        nonlocal prefix, boundaries, server_time
+        if isinstance(obj, list):
+            for x in obj:
+                _walk(x)
+        elif isinstance(obj, dict):
+            if obj.get("notifyCampaignIdPrefix") and not prefix:
+                prefix = str(obj["notifyCampaignIdPrefix"])
+                boundaries = obj.get("dayBoundaries") if isinstance(obj.get("dayBoundaries"), list) else []
+            if obj.get("serverCurrentTime") and not server_time:
+                server_time = obj.get("serverCurrentTime")
+            for v in obj.values():
+                _walk(v)
+
+    _walk(nd)
+    if not server_time:
+        server_time = ((nd.get("props") or {}).get("pageProps") or {}).get("serverCurrentTime")
+    if not prefix or not server_time or not boundaries:
+        raise RuntimeError("Breakfast campaign metadata missing")
+    now_dt = datetime.fromisoformat(str(server_time).replace("Z", "+00:00"))
+    day = 0
+    for b in boundaries:
+        if not isinstance(b, dict):
+            continue
+        try:
+            s_dt = datetime.fromisoformat(str(b.get("startTime", "")).replace("Z", "+00:00"))
+            e_dt = datetime.fromisoformat(str(b.get("endTime", "")).replace("Z", "+00:00"))
+            if s_dt <= now_dt < e_dt:
+                day = int(b.get("day") or 0)
+                break
+        except Exception:
+            continue
+    if not day:
+        raise RuntimeError("Outside breakfast campaign day boundaries")
+    campaign = f"{prefix}{day}"
+    _breakfast_campaign_cache["campaign"] = campaign
+    _breakfast_campaign_cache["expires_at"] = time.time() + 300
+    return campaign
+
+
+def claim_breakfast_for_session(uid: str, mobile: str, slot: int = BREAKFAST_SLOT_DEFAULT) -> Dict[str, Any]:
+    clean_m = re.sub(r"\D", "", str(mobile or ""))[-10:]
+    doc = fb_ref(f"sessions/{uid}/{clean_m}").get()
+    if not isinstance(doc, dict) or not (doc.get("tid") or doc.get("token")):
+        return {"mobile": clean_m, "success": False, "error": "Session missing or tid not found"}
+    try:
+        campaign = resolve_breakfast_campaign()
+    except Exception as e:
+        return {"mobile": clean_m, "success": False, "error": f"Campaign error: {e}"}
+
+    dev = build_device_profile(clean_m)
+    device_id = str(doc.get("deviceId") or doc.get("device_id") or dev["device_id"])
+    headers = {
+        "Host": "events.swiggy.com",
+        "Accept": "*/*",
+        "Content-Type": "application/json",
+        "Origin": "https://events.swiggy.com",
+        "Referer": BREAKFAST_OFFER_PAGE,
+        "token": str(doc.get("token") or doc.get("tid") or ""),
+        "tid": str(doc.get("tid") or ""),
+        "User-Agent": BREAKFAST_EVENT_UA,
+        "x-requested-with": "in.swiggy.android",
+    }
+    if doc.get("sid"):
+        headers["sid"] = str(doc["sid"])
+    if device_id:
+        headers["deviceid"] = device_id
+        headers["swuid"] = device_id
+
+    slot_val = int(slot or BREAKFAST_SLOT_DEFAULT)
+    pool = get_proxy_pool()
+    with ProxyPinScope(pool, clean_m) as pinned:
+        check_url = f"{BREAKFAST_NOTIFY_URL}?campaign={urllib.parse.quote(campaign)}"
+        try:
+            req_chk = urlrequest.Request(check_url, headers=headers, method="GET")
+            with _urlopen_with_proxy(req_chk, timeout=12, proxy_url=pinned) as r_chk:
+                chk_json = json.loads(r_chk.read().decode("utf-8", errors="ignore") or "{}")
+            if chk_json.get("shouldNotify") is True and chk_json.get("value") == slot_val:
+                save_child(
+                    f"offer_claims/{uid}",
+                    f"{clean_m}_breakfast",
+                    {"mobile": clean_m, "offer": "breakfast", "status": "already", "slot": slot_val, "campaign": campaign, "created_at": now_ist_str()},
+                )
+                return {"mobile": clean_m, "success": True, "status": "already", "message": "Already voted"}
+        except Exception:
+            pass
+
+        payload = json.dumps({"campaign": campaign, "value": slot_val}).encode("utf-8")
+        try:
+            req_vote = urlrequest.Request(BREAKFAST_NOTIFY_URL, data=payload, headers=headers, method="POST")
+            with _urlopen_with_proxy(req_vote, timeout=15, proxy_url=pinned) as r_vote:
+                vote_raw = r_vote.read().decode("utf-8", errors="ignore")
+                vote_json = json.loads(vote_raw) if vote_raw else {}
+                http_code = int(r_vote.status)
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode("utf-8", errors="ignore") if e.fp else ""
+            return {"mobile": clean_m, "success": False, "error": f"HTTP {e.code}: {raw[:160]}"}
+        except Exception as e:
+            return {"mobile": clean_m, "success": False, "error": f"network: {e}"}
+
+    msg = str(vote_json.get("status_message") or vote_json.get("message") or f"HTTP {http_code}")
+    ok = http_code == 200 and (
+        vote_json.get("success") is True
+        or vote_json.get("shouldNotify") is True
+        or vote_json.get("status_code") in (0, 1)
+        or bool(re.search(r"success|subscribed|notify", msg, re.IGNORECASE))
+    )
+    if not ok:
+        return {"mobile": clean_m, "success": False, "error": f"rejected: {msg}"}
+    save_child(
+        f"offer_claims/{uid}",
+        f"{clean_m}_breakfast",
+        {"mobile": clean_m, "offer": "breakfast", "status": "claimed", "slot": slot_val, "campaign": campaign, "created_at": now_ist_str()},
+    )
+    return {"mobile": clean_m, "success": True, "status": "claimed", "message": "Claimed for breakfast"}
 
 
 # ─── WALLET, UPI, QR, ACCESS KEY & COUPON HELPERS ───
@@ -2036,25 +2104,21 @@ async def handle_bulk_upload(update: Update, context: ContextTypes.DEFAULT_TYPE)
     fresh_count = 0
     used_count = 0
 
-    access_key = get_or_create_user_access_key(user.id)
     for entry in extracted:
         mob = re.sub(r"\D", "", str(entry.get("mobile") or entry.get("phone") or ""))[-10:]
         if not mob:
             failed += 1
             continue
         rec = canonical_session_record(uid_str, mob, entry, login_mode="json")
-        is_valid, st, checked_rec = validate_swiggy_session_live(mob, rec)
-        if not is_valid:
-            if st == "expired":
-                expired += 1
-            else:
-                failed += 1
+        st, checked_rec = check_swiggy_session_and_orders(mob, rec)
+        if st == "expired":
+            expired += 1
             continue
         if st == "used":
             used_count += 1
         elif st == "fresh":
             fresh_count += 1
-        _save_key_bound_session(access_key, uid_str, mob, checked_rec)
+        save_child(f"sessions/{uid_str}", mob, checked_rec)
         logged_in += 1
 
     merged_list = sync_sessions_json_blob(uid_str)
@@ -2420,64 +2484,6 @@ def _get_user_sessions(uid: str) -> List[Dict[str, Any]]:
     return out
 
 
-
-
-def _resolve_access_key_and_uid(headers: Any) -> Tuple[str, str]:
-    raw_key = (headers.get("X-User-Key") or "").strip().upper()
-    uid = _resolve_uid_from_key(raw_key)
-    if raw_key and re.fullmatch(r"GBX-SWG-[A-Z0-9]{4}-[A-Z0-9]{3}", raw_key):
-        return raw_key, uid
-    if uid.isdigit():
-        k = get_or_create_user_access_key(int(uid))
-        return k, uid
-    return raw_key or "GUEST", uid
-
-
-def _save_key_bound_session(access_key: str, uid: str, mob: str, checked: Dict[str, Any]) -> None:
-    save_child(f"sessions/{uid}", mob, checked)
-    if access_key:
-        save_child(f"key_sessions/{access_key}", mob, checked)
-        save_set(f"active_key_sessions/{access_key}", mob)
-    save_set(f"active_sessions/{uid}", mob)
-
-
-def _get_key_bound_sessions(access_key: str, uid: str) -> List[Dict[str, Any]]:
-    merged: Dict[str, Dict[str, Any]] = {}
-    for path in (f"key_sessions/{access_key}" if access_key else "", f"sessions/{uid}"):
-        if not path:
-            continue
-        node = fb_ref(path).get()
-        if isinstance(node, dict):
-            for mob, sess in node.items():
-                if isinstance(sess, dict):
-                    clean_m = re.sub(r"\D", "", str(sess.get("mobile") or mob))[-10:]
-                    if clean_m:
-                        merged[clean_m] = {
-                            **sess,
-                            "mobile": clean_m,
-                            "name": str(sess.get("name") or sess.get("customerName") or "GBX"),
-                        }
-    return list(merged.values())
-
-
-def _save_key_bound_address(access_key: str, uid: str, addr_id: str, payload: Dict[str, Any]) -> None:
-    save_child(f"addresses/{uid}", addr_id, payload)
-    if access_key:
-        save_child(f"key_addresses/{access_key}", addr_id, payload)
-
-
-def _get_key_bound_addresses(access_key: str, uid: str) -> Dict[str, Dict[str, Any]]:
-    out: Dict[str, Dict[str, Any]] = {}
-    for path in (f"addresses/{uid}", f"key_addresses/{access_key}" if access_key else ""):
-        if not path:
-            continue
-        node = fb_ref(path).get()
-        if isinstance(node, dict):
-            for aid, val in node.items():
-                if isinstance(val, dict):
-                    out[str(val.get("id") or aid)] = val
-    return out
-
 class MiniWebHandler(SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=BASE_DIR, **kwargs)
@@ -2580,9 +2586,8 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
             return
 
         if p == "/api/sessions":
-            access_key, uid = _resolve_access_key_and_uid(self.headers)
-            sessions = _get_key_bound_sessions(access_key, uid)
-            active = fb_ref(f"active_key_sessions/{access_key}").get() or fb_ref(f"active_sessions/{uid}").get()
+            sessions = _get_user_sessions(uid)
+            active = fb_ref(f"active_sessions/{uid}").get()
             self._send_json(200, {"success": True, "sessions": sessions, "active_mobile": str(active or "")})
             return
 
@@ -2631,43 +2636,31 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
             return
 
         if p.startswith("/api/addresses/"):
-            access_key, uid = _resolve_access_key_and_uid(self.headers)
-            mob = re.sub(r"\D", "", p.rsplit("/", 1)[-1])[-10:]
-            addr_map = _get_key_bound_addresses(access_key, uid)
-            all_addrs = list(addr_map.values())
+            mob = re.sub(r"\D", "", urllib.parse.unquote(p.rsplit("/", 1)[-1]))[-10:]
+            node = fb_ref(f"addresses/{uid}").get()
+            all_addrs = [v for v in node.values() if isinstance(v, dict)] if isinstance(node, dict) else []
             global_addrs = [a for a in all_addrs if a.get("is_global", True)]
             acct_addrs = [a for a in all_addrs if not a.get("is_global", True) and str(a.get("mobile") or "") == mob]
-
             if mob:
                 sess = fb_ref(f"sessions/{uid}/{mob}").get()
                 if isinstance(sess, dict) and (sess.get("tid") or sess.get("token")):
                     ok, _, data = _swiggy_http_json(
-                        f"{SWIGGY_BASES['profile']}/api/v3/app/address",
+                        f"{SWIGGY_BASES['profile']}/api/v1/address",
                         method="GET",
                         headers=build_swiggy_headers(mob, sess),
                         phone_seed=mob,
+                        timeout=10,
                     )
                     if ok:
                         raw_list = data.get("data") if isinstance(data.get("data"), list) else []
-                        if not raw_list and isinstance(data.get("data"), dict):
-                            raw_list = data["data"].get("addresses") or []
+                        existing_ids = {str(a.get("id") or a.get("address_id") or "") for a in acct_addrs}
                         for item in raw_list:
                             if not isinstance(item, dict):
                                 continue
                             aid = str(item.get("id") or item.get("address_id") or "")
-                            if aid and not any(str(x.get("id") or "") == aid for x in acct_addrs):
-                                acct_addrs.append({
-                                    "id": aid,
-                                    "mobile": mob,
-                                    "is_global": False,
-                                    "source": "swiggy",
-                                    "annotation": item.get("annotation") or item.get("name") or "Saved",
-                                    "address": item.get("address") or item.get("formatted_address") or "",
-                                    "area": item.get("area") or "",
-                                    "lat": item.get("lat"),
-                                    "lng": item.get("lng"),
-                                })
-
+                            if aid and aid in existing_ids:
+                                continue
+                            acct_addrs.append({**item, "id": aid, "mobile": mob, "is_global": False, "source": "swiggy"})
             self._send_json(
                 200,
                 {
@@ -2684,49 +2677,37 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
             lng = (qs.get("lng") or [""])[0]
             mob = re.sub(r"\D", "", (qs.get("mobile") or [""])[0])[-10:]
             sess = fb_ref(f"sessions/{uid}/{mob}").get() if mob else None
-            area = ""
-            full_addr = ""
             ok, _, data = _swiggy_http_json(
                 f"{SWIGGY_BASES['maps']}/addresses/nearby?lat_long={lat},{lng}&radius_mtr=50000",
                 method="GET",
                 headers=build_swiggy_headers(mob, sess),
                 phone_seed=mob or uid,
             )
-            if ok and isinstance(data.get("data"), list) and data["data"]:
-                first = data["data"][0] or {}
-                area = str(first.get("area") or first.get("locality") or "").strip()
-                full_addr = str(first.get("formatted_address") or first.get("address") or "").strip()
-            if not area and lat and lng:
+            first = (data.get("data") or [None])[0] if isinstance(data.get("data"), list) and data.get("data") else {}
+            area_name = str(first.get("area") or first.get("locality") or "").strip()
+            addr_text = str(first.get("formatted_address") or first.get("address") or "").strip()
+            if not area_name and lat and lng:
                 try:
-                    req = urlrequest.Request(
-                        f"https://nominatim.openstreetmap.org/reverse?format=json&lat={lat}&lon={lng}",
+                    n_req = urlrequest.Request(
+                        f"https://nominatim.openstreetmap.org/reverse?format=json&lat={urllib.parse.quote(lat)}&lon={urllib.parse.quote(lng)}",
                         headers={"User-Agent": "GBX-Swiggy-Pro/1.0"},
                     )
-                    with urlrequest.urlopen(req, timeout=8) as resp:
-                        nom = json.loads(resp.read().decode("utf-8", errors="ignore") or "{}")
-                    addr_obj = nom.get("address") if isinstance(nom.get("address"), dict) else {}
-                    area = str(
-                        addr_obj.get("suburb")
-                        or addr_obj.get("neighbourhood")
-                        or addr_obj.get("city_district")
-                        or addr_obj.get("city")
-                        or addr_obj.get("town")
-                        or ""
+                    with urlrequest.urlopen(n_req, timeout=8) as n_resp:
+                        n_data = json.loads(n_resp.read().decode("utf-8", errors="ignore") or "{}")
+                    n_addr = n_data.get("address") if isinstance(n_data.get("address"), dict) else {}
+                    area_name = str(
+                        n_addr.get("suburb") or n_addr.get("neighbourhood") or n_addr.get("city_district")
+                        or n_addr.get("town") or n_addr.get("city") or n_data.get("name") or "Current Location"
                     ).strip()
-                    full_addr = str(nom.get("display_name") or "").strip()
+                    if not addr_text:
+                        addr_text = str(n_data.get("display_name") or area_name)
                 except Exception:
-                    pass
-            place_name = area or (full_addr.split(",")[0].strip() if full_addr else "Current Location")
-            self._send_json(
-                200,
-                {
-                    "success": True,
-                    "location": {
-                        "area": place_name,
-                        "address": full_addr or place_name,
-                    },
-                },
-            )
+                    area_name = "Current Location"
+            if not area_name:
+                area_name = "Current Location"
+            if not addr_text:
+                addr_text = area_name
+            self._send_json(200, {"success": True, "location": {"area": area_name, "address": addr_text}})
             return
 
         if p in ("/api/location/search", "/api/location/autocomplete"):
@@ -2761,6 +2742,22 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
             self._send_json(200, {"success": False, "error": "Use autocomplete coordinates."})
             return
 
+        if p == "/api/search/restaurants":
+            mob = re.sub(r"\D", "", (qs.get("mobile") or [""])[0])[-10:]
+            q = (qs.get("q") or qs.get("query") or [""])[0].strip()
+            lat = (qs.get("lat") or [""])[0]
+            lng = (qs.get("lng") or [""])[0]
+            sess = fb_ref(f"sessions/{uid}/{mob}").get() if mob else None
+            ok, _, data = _swiggy_http_json(
+                f"{SWIGGY_BASES['disc']}/api/v3/search/?lat={lat}&lng={lng}",
+                method="POST",
+                headers=build_swiggy_headers(mob, sess),
+                body={"query": q, "categoryPage": "FOOD"},
+                phone_seed=mob or uid,
+            )
+            self._send_json(200, {"success": ok, "restaurants": data.get("restaurants") or [], "error": data.get("error") or ""})
+            return
+
         if p == "/api/cart/state":
             cart_doc = fb_ref(f"carts/{uid}").get() or {}
             self._send_json(200, {"success": True, "cart": cart_doc.get("cart"), "loc": cart_doc.get("loc")})
@@ -2793,46 +2790,47 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
             return
 
         if p.startswith("/api/orders/"):
-            mob = re.sub(r"\D", "", p.rsplit("/", 1)[-1])[-10:]
+            mob = re.sub(r"\D", "", urllib.parse.unquote(p.rsplit("/", 1)[-1]))[-10:]
             node = fb_ref(f"orders/{uid}").get()
             orders = [
                 v for v in node.values()
                 if isinstance(v, dict) and (not mob or re.sub(r"\D", "", str(v.get("mobile") or ""))[-10:] == mob)
             ] if isinstance(node, dict) else []
-
+            seen_oids = {str(o.get("order_id") or "") for o in orders}
             if mob:
                 sess = fb_ref(f"sessions/{uid}/{mob}").get()
                 if isinstance(sess, dict) and (sess.get("tid") or sess.get("token")):
                     ok, _, data = _swiggy_http_json(
-                        f"{SWIGGY_BASES['dash']}/api/v1/order/all?limit=20",
+                        f"{SWIGGY_BASES['dash']}/api/v1/order/all?limit=15",
                         method="GET",
                         headers=build_swiggy_headers(mob, sess),
                         phone_seed=mob,
+                        timeout=10,
                     )
                     if ok:
-                        live_list = []
+                        sw_orders = []
                         if isinstance(data.get("data"), dict):
-                            live_list = data["data"].get("orders") or []
+                            sw_orders = data["data"].get("orders") or []
                         elif isinstance(data.get("orders"), list):
-                            live_list = data["orders"]
-                        seen_ids = {str(o.get("order_id") or "") for o in orders}
-                        for lo in live_list:
-                            if not isinstance(lo, dict):
+                            sw_orders = data["orders"]
+                        for o in sw_orders:
+                            if not isinstance(o, dict):
                                 continue
-                            oid = str(lo.get("order_id") or lo.get("id") or "")
-                            if oid and oid not in seen_ids:
-                                seen_ids.add(oid)
-                                orders.append({
-                                    "order_id": oid,
-                                    "mobile": mob,
-                                    "restaurant": lo.get("restaurant_name") or (lo.get("restaurant") or {}).get("name") or "Swiggy Order",
-                                    "amount": lo.get("order_total") or lo.get("net_total") or 0,
-                                    "status_label": lo.get("order_status") or lo.get("delivery_status") or "Placed",
-                                    "created_at": str(lo.get("order_time") or lo.get("created_at") or ""),
-                                    "created_ts": 0,
-                                    "source": "swiggy_live",
-                                })
-
+                            oid = str(o.get("order_id") or o.get("id") or "")
+                            if oid and oid in seen_oids:
+                                continue
+                            seen_oids.add(oid)
+                            orders.append({
+                                "order_id": oid,
+                                "mobile": mob,
+                                "restaurant": str(o.get("restaurant_name") or o.get("restaurantName") or "Swiggy Order"),
+                                "amount": float(o.get("order_total") or o.get("net_total") or 0),
+                                "status_label": str(o.get("order_status") or o.get("status") or "Completed"),
+                                "items": o.get("order_items") or o.get("items") or [],
+                                "created_at": str(o.get("order_time") or o.get("created_at") or ""),
+                                "created_ts": float(o.get("order_time_ts") or 0),
+                                "source": "swiggy",
+                            })
             orders.sort(key=lambda x: float(x.get("created_ts") or 0), reverse=True)
             self._send_json(200, {"success": True, "orders": orders})
             return
@@ -2874,24 +2872,18 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
             return
 
         if p == "/api/auth/import_json":
-            access_key, uid = _resolve_access_key_and_uid(self.headers)
             raw_payload = body.get("json_data") if isinstance(body.get("json_data"), dict) else body
             if isinstance(body.get("json_data"), str):
                 parsed_list = extract_json_sessions_from_upload("import.json", body["json_data"].encode("utf-8"))
                 raw_payload = parsed_list[0] if parsed_list else body
-            if not isinstance(raw_payload, dict):
-                self._send_json(200, {"success": False, "error": "Invalid JSON session format."})
-                return
             mob = re.sub(r"\D", "", str(raw_payload.get("mobile") or raw_payload.get("phone") or ""))[-10:]
-            if len(mob) != 10:
-                self._send_json(200, {"success": False, "error": "Valid 10-digit mobile number not found in JSON."})
+            if not mob:
+                self._send_json(200, {"success": False, "error": "Mobile number not found in JSON."})
                 return
             rec = canonical_session_record(uid, mob, raw_payload, login_mode="json")
-            is_valid, st, checked = validate_swiggy_session_live(mob, rec)
-            if not is_valid:
-                self._send_json(200, {"success": False, "status": st, "error": f"Session is {st} or invalid. Not saved."})
-                return
-            _save_key_bound_session(access_key, uid, mob, checked)
+            st, checked = check_swiggy_session_and_orders(mob, rec)
+            save_child(f"sessions/{uid}", mob, checked)
+            save_set(f"active_sessions/{uid}", mob)
             sync_sessions_json_blob(uid)
             self._send_json(200, {"success": True, "mobile": mob, "name": checked["name"], "status": st, "session": checked})
             return
@@ -3016,27 +3008,19 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
                 if not isinstance(doc, dict):
                     self._send_json(200, {"success": False, "is_expired": True, "error": "Session not found."})
                     return
-                ok, code, data = _swiggy_http_json(
+                ok, _, data = _swiggy_http_json(
                     f"{SWIGGY_BASES['profile']}/api/v1/delete/user_check",
                     method="GET",
                     headers=build_swiggy_headers(mob, doc),
                     phone_seed=mob,
                 )
-                sc = int(data.get("statusCode", -1)) if isinstance(data, dict) else -1
-                is_ready = ok and sc in (0, 28)
-                save_child(f"delete_jobs/{uid}", mob, {
-                    "mobile": mob,
-                    "state": "ready" if is_ready else "error",
-                    "code": sc,
-                    "updatedAt": now_ist_str(),
-                })
+                save_child(f"delete_jobs/{uid}", mob, {"mobile": mob, "state": "ready", "updatedAt": now_ist_str()})
                 self._send_json(
                     200,
                     {
-                        "success": is_ready,
-                        "statusCode": sc,
+                        "success": ok and int(data.get("statusCode", -1)) == 28,
                         "data": data,
-                        "error": (data.get("statusMessage") or data.get("error") or ("" if is_ready else f"Swiggy HTTP {code}")),
+                        "error": data.get("statusMessage") or data.get("error") or "",
                     },
                 )
                 return
@@ -3046,15 +3030,14 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
                 if not isinstance(doc, dict):
                     self._send_json(200, {"success": False, "is_expired": True, "error": "Session not found."})
                     return
-                ok, code, data = _swiggy_http_json(
+                ok, _, data = _swiggy_http_json(
                     f"{SWIGGY_BASES['profile']}/api/v1/delete/user",
                     method="POST",
                     headers=build_swiggy_headers(mob, doc),
                     body={"otp": otp},
                     phone_seed=mob,
                 )
-                sc = int(data.get("statusCode", -1)) if isinstance(data, dict) else -1
-                deleted = ok and sc in (0, 33)
+                deleted = ok and int(data.get("statusCode", -1)) == 33
                 if deleted:
                     save_child(f"sessions/{uid}", mob, None)
                     save_child(f"delete_jobs/{uid}", mob, {"mobile": mob, "state": "archived", "updatedAt": now_ist_str()})
@@ -3063,18 +3046,16 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
                     200,
                     {
                         "success": deleted,
-                        "statusCode": sc,
                         "data": data,
-                        "error": (data.get("statusMessage") or data.get("error") or ("" if deleted else f"Swiggy HTTP {code}")),
+                        "error": data.get("statusMessage") or data.get("error") or "",
                     },
                 )
                 return
 
         if p == "/api/addresses/add":
-            access_key, uid = _resolve_access_key_and_uid(self.headers)
             addr_id = f"addr_{secrets.token_hex(4)}"
-            payload = {**body, "id": addr_id, "access_key": access_key, "is_global": True, "created_at": now_ist_str()}
-            _save_key_bound_address(access_key, uid, addr_id, payload)
+            payload = {**body, "id": addr_id, "is_global": True, "created_at": now_ist_str()}
+            save_child(f"addresses/{uid}", addr_id, payload)
             self._send_json(200, {"success": True, "id": addr_id})
             return
 
@@ -3097,28 +3078,14 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
             q = str(body.get("q") or body.get("query") or "").strip()
             lat, lng = body.get("lat"), body.get("lng")
             sess = fb_ref(f"sessions/{uid}/{mob}").get() if mob else None
-            ok, code, data = _swiggy_http_json(
+            ok, _, data = _swiggy_http_json(
                 f"{SWIGGY_BASES['disc']}/api/v3/search/?lat={lat}&lng={lng}",
                 method="POST",
                 headers=build_swiggy_headers(mob, sess),
                 body={"query": q, "categoryPage": "FOOD"},
                 phone_seed=mob or uid,
             )
-            if not ok or code == 404:
-                dapi_url = (
-                    f"https://www.swiggy.com/dapi/restaurants/search/v3"
-                    f"?lat={lat}&lng={lng}&str={urllib.parse.quote(q)}&trackingId=undefined&submitAction=ENTER"
-                )
-                ok, code, data = _swiggy_http_json(
-                    dapi_url,
-                    method="GET",
-                    headers=build_swiggy_headers(mob, sess),
-                    phone_seed=mob or uid,
-                )
-            rests = data.get("restaurants") or []
-            if not rests and isinstance(data.get("data"), dict):
-                rests = data["data"].get("restaurants") or []
-            self._send_json(200, {"success": ok, "restaurants": rests, "error": data.get("error") or ("" if ok else f"Search failed ({code})")})
+            self._send_json(200, {"success": ok, "restaurants": data.get("restaurants") or [], "error": data.get("error") or ""})
             return
 
         if p == "/api/search/menu":
@@ -3194,12 +3161,6 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
             return
 
         if p == "/api/cart/import_group":
-            access_key, uid = _resolve_access_key_and_uid(self.headers)
-            link = str(body.get("link") or body.get("url") or "").strip()
-            if not link:
-                self._send_json(200, {"success": False, "error": "Group cart import requires a live Swiggy group session."})
-                return
-            save_child(f"carts/{uid}", "last_group_link", {"link": link, "access_key": access_key, "at": now_ist_str()})
             self._send_json(200, {"success": False, "error": "Group cart import requires a live Swiggy group session."})
             return
 
@@ -3280,19 +3241,22 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
             self._send_json(200, {"success": True})
             return
 
-        if p in ("/api/tools/night_claim", "/api/tools/batch"):
-            if p == "/api/tools/batch" and str(body.get("action") or "").lower() != "night":
+        if p in ("/api/tools/night_claim", "/api/tools/breakfast_claim", "/api/tools/batch"):
+            action = "night" if p == "/api/tools/night_claim" else ("breakfast" if p == "/api/tools/breakfast_claim" else str(body.get("action") or "").lower())
+            if action not in ("night", "breakfast"):
                 self._send_json(503, {"success": False, "disabled": True, "error": "Tool is currently OFF."})
                 return
             mobiles = body.get("mobiles") if isinstance(body.get("mobiles"), list) else []
-            slot = int(body.get("slot") or 1)
+            default_slot = BREAKFAST_SLOT_DEFAULT if action == "breakfast" else 1
+            slot = int(body.get("slot") or body.get("value") or default_slot)
+            fn = claim_breakfast_for_session if action == "breakfast" else claim_late_night_for_session
             results: List[Dict[str, Any]] = []
             if mobiles:
                 with ThreadPoolExecutor(max_workers=min(8, len(mobiles))) as ex:
-                    futs = [ex.submit(claim_late_night_for_session, uid, m, slot) for m in mobiles]
+                    futs = [ex.submit(fn, uid, m, slot) for m in mobiles]
                     for fut in as_completed(futs):
                         results.append(fut.result())
-            self._send_json(200, {"success": True, "results": results})
+            self._send_json(200, {"success": True, "offer": action, "results": results})
             return
 
         if p.startswith("/api/tools/"):
