@@ -959,6 +959,76 @@ def canonical_session_record(uid: str, mobile: str, raw: Dict[str, Any], login_m
     }
 
 
+
+
+def validate_swiggy_session_live(mobile: str, session: Dict[str, Any]) -> Tuple[bool, str, Dict[str, Any]]:
+    """
+    Strictly verifies whether a Swiggy session JSON is valid, non-expired, and checks order history.
+    Returns (is_valid, status, updated_session) where status is:
+      - 'fresh' (valid, 0 orders)
+      - 'used' (valid, >=1 order)
+      - 'expired' (401/403/missing token/tid)
+      - 'invalid' (malformed or rejected by Swiggy profile/order API)
+    """
+    clean_m = re.sub(r"\D", "", str(mobile or session.get("mobile") or session.get("phone") or ""))[-10:]
+    if len(clean_m) != 10:
+        return False, "invalid", session
+    token = str(session.get("token") or session.get("tid") or "").strip()
+    if not token or len(token) < 6:
+        return False, "expired", session
+
+    # First check profile/session validity
+    p_ok, p_code, p_data = _swiggy_http_json(
+        f"{SWIGGY_BASES['profile']}/api/v3/app/profile",
+        method="GET",
+        headers=build_swiggy_headers(clean_m, session),
+        phone_seed=clean_m,
+        timeout=10,
+    )
+    if p_code in (401, 403):
+        return False, "expired", session
+    if p_ok and isinstance(p_data, dict):
+        if int(p_data.get("statusCode", 0)) not in (0,):
+            msg = str(p_data.get("statusMessage") or p_data.get("error") or "").lower()
+            if "expire" in msg or "invalid" in msg or "auth" in msg or "token" in msg:
+                return False, "expired", session
+        inner = p_data.get("data") if isinstance(p_data.get("data"), dict) else {}
+        fetched_name = str(inner.get("name") or inner.get("customerName") or session.get("name") or "GBX").strip()
+        fetched_mob = re.sub(r"\D", "", str(inner.get("mobile") or inner.get("phone") or clean_m))[-10:] or clean_m
+        if fetched_mob != clean_m:
+            return False, "invalid", session
+        if fetched_name:
+            session["name"] = fetched_name
+
+    # Check order history to classify fresh vs used
+    o_ok, o_code, o_data = _swiggy_http_json(
+        f"{SWIGGY_BASES['dash']}/api/v1/order/all?limit=1",
+        method="GET",
+        headers=build_swiggy_headers(clean_m, session),
+        phone_seed=clean_m,
+        timeout=10,
+    )
+    if o_code in (401, 403):
+        return False, "expired", session
+    if not p_ok and not o_ok:
+        return False, "invalid", session
+
+    orders = []
+    if isinstance(o_data, dict):
+        if isinstance(o_data.get("data"), dict):
+            orders = o_data["data"].get("orders") or []
+        elif isinstance(o_data.get("orders"), list):
+            orders = o_data["orders"]
+    if len(orders) > 0:
+        session["is_done"] = True
+        session["is_ordered"] = True
+        session["order_count"] = max(1, int(session.get("order_count", 0) or 0))
+        return True, "used", session
+    session["is_done"] = False
+    session["is_ordered"] = False
+    session["order_count"] = 0
+    return True, "fresh", session
+
 def check_swiggy_session_and_orders(mobile: str, session: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
     """
     Returns (status, updated_session):
@@ -1953,21 +2023,25 @@ async def handle_bulk_upload(update: Update, context: ContextTypes.DEFAULT_TYPE)
     fresh_count = 0
     used_count = 0
 
+    access_key = get_or_create_user_access_key(user.id)
     for entry in extracted:
         mob = re.sub(r"\D", "", str(entry.get("mobile") or entry.get("phone") or ""))[-10:]
         if not mob:
             failed += 1
             continue
         rec = canonical_session_record(uid_str, mob, entry, login_mode="json")
-        st, checked_rec = check_swiggy_session_and_orders(mob, rec)
-        if st == "expired":
-            expired += 1
+        is_valid, st, checked_rec = validate_swiggy_session_live(mob, rec)
+        if not is_valid:
+            if st == "expired":
+                expired += 1
+            else:
+                failed += 1
             continue
         if st == "used":
             used_count += 1
         elif st == "fresh":
             fresh_count += 1
-        save_child(f"sessions/{uid_str}", mob, checked_rec)
+        _save_key_bound_session(access_key, uid_str, mob, checked_rec)
         logged_in += 1
 
     merged_list = sync_sessions_json_blob(uid_str)
@@ -2333,6 +2407,64 @@ def _get_user_sessions(uid: str) -> List[Dict[str, Any]]:
     return out
 
 
+
+
+def _resolve_access_key_and_uid(headers: Any) -> Tuple[str, str]:
+    raw_key = (headers.get("X-User-Key") or "").strip().upper()
+    uid = _resolve_uid_from_key(raw_key)
+    if raw_key and re.fullmatch(r"GBX-SWG-[A-Z0-9]{4}-[A-Z0-9]{3}", raw_key):
+        return raw_key, uid
+    if uid.isdigit():
+        k = get_or_create_user_access_key(int(uid))
+        return k, uid
+    return raw_key or "GUEST", uid
+
+
+def _save_key_bound_session(access_key: str, uid: str, mob: str, checked: Dict[str, Any]) -> None:
+    save_child(f"sessions/{uid}", mob, checked)
+    if access_key:
+        save_child(f"key_sessions/{access_key}", mob, checked)
+        save_set(f"active_key_sessions/{access_key}", mob)
+    save_set(f"active_sessions/{uid}", mob)
+
+
+def _get_key_bound_sessions(access_key: str, uid: str) -> List[Dict[str, Any]]:
+    merged: Dict[str, Dict[str, Any]] = {}
+    for path in (f"key_sessions/{access_key}" if access_key else "", f"sessions/{uid}"):
+        if not path:
+            continue
+        node = fb_ref(path).get()
+        if isinstance(node, dict):
+            for mob, sess in node.items():
+                if isinstance(sess, dict):
+                    clean_m = re.sub(r"\D", "", str(sess.get("mobile") or mob))[-10:]
+                    if clean_m:
+                        merged[clean_m] = {
+                            **sess,
+                            "mobile": clean_m,
+                            "name": str(sess.get("name") or sess.get("customerName") or "GBX"),
+                        }
+    return list(merged.values())
+
+
+def _save_key_bound_address(access_key: str, uid: str, addr_id: str, payload: Dict[str, Any]) -> None:
+    save_child(f"addresses/{uid}", addr_id, payload)
+    if access_key:
+        save_child(f"key_addresses/{access_key}", addr_id, payload)
+
+
+def _get_key_bound_addresses(access_key: str, uid: str) -> Dict[str, Dict[str, Any]]:
+    out: Dict[str, Dict[str, Any]] = {}
+    for path in (f"addresses/{uid}", f"key_addresses/{access_key}" if access_key else ""):
+        if not path:
+            continue
+        node = fb_ref(path).get()
+        if isinstance(node, dict):
+            for aid, val in node.items():
+                if isinstance(val, dict):
+                    out[str(val.get("id") or aid)] = val
+    return out
+
 class MiniWebHandler(SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=BASE_DIR, **kwargs)
@@ -2435,8 +2567,9 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
             return
 
         if p == "/api/sessions":
-            sessions = _get_user_sessions(uid)
-            active = fb_ref(f"active_sessions/{uid}").get()
+            access_key, uid = _resolve_access_key_and_uid(self.headers)
+            sessions = _get_key_bound_sessions(access_key, uid)
+            active = fb_ref(f"active_key_sessions/{access_key}").get() or fb_ref(f"active_sessions/{uid}").get()
             self._send_json(200, {"success": True, "sessions": sessions, "active_mobile": str(active or "")})
             return
 
@@ -2485,9 +2618,10 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
             return
 
         if p.startswith("/api/addresses/"):
+            access_key, uid = _resolve_access_key_and_uid(self.headers)
             mob = re.sub(r"\D", "", p.rsplit("/", 1)[-1])[-10:]
-            node = fb_ref(f"addresses/{uid}").get()
-            all_addrs = [v for v in node.values() if isinstance(v, dict)] if isinstance(node, dict) else []
+            addr_map = _get_key_bound_addresses(access_key, uid)
+            all_addrs = list(addr_map.values())
             global_addrs = [a for a in all_addrs if a.get("is_global", True)]
             acct_addrs = [a for a in all_addrs if not a.get("is_global", True) and str(a.get("mobile") or "") == mob]
 
@@ -2727,18 +2861,24 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
             return
 
         if p == "/api/auth/import_json":
+            access_key, uid = _resolve_access_key_and_uid(self.headers)
             raw_payload = body.get("json_data") if isinstance(body.get("json_data"), dict) else body
             if isinstance(body.get("json_data"), str):
                 parsed_list = extract_json_sessions_from_upload("import.json", body["json_data"].encode("utf-8"))
                 raw_payload = parsed_list[0] if parsed_list else body
+            if not isinstance(raw_payload, dict):
+                self._send_json(200, {"success": False, "error": "Invalid JSON session format."})
+                return
             mob = re.sub(r"\D", "", str(raw_payload.get("mobile") or raw_payload.get("phone") or ""))[-10:]
-            if not mob:
-                self._send_json(200, {"success": False, "error": "Mobile number not found in JSON."})
+            if len(mob) != 10:
+                self._send_json(200, {"success": False, "error": "Valid 10-digit mobile number not found in JSON."})
                 return
             rec = canonical_session_record(uid, mob, raw_payload, login_mode="json")
-            st, checked = check_swiggy_session_and_orders(mob, rec)
-            save_child(f"sessions/{uid}", mob, checked)
-            save_set(f"active_sessions/{uid}", mob)
+            is_valid, st, checked = validate_swiggy_session_live(mob, rec)
+            if not is_valid:
+                self._send_json(200, {"success": False, "status": st, "error": f"Session is {st} or invalid. Not saved."})
+                return
+            _save_key_bound_session(access_key, uid, mob, checked)
             sync_sessions_json_blob(uid)
             self._send_json(200, {"success": True, "mobile": mob, "name": checked["name"], "status": st, "session": checked})
             return
@@ -2918,9 +3058,10 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
                 return
 
         if p == "/api/addresses/add":
+            access_key, uid = _resolve_access_key_and_uid(self.headers)
             addr_id = f"addr_{secrets.token_hex(4)}"
-            payload = {**body, "id": addr_id, "is_global": True, "created_at": now_ist_str()}
-            save_child(f"addresses/{uid}", addr_id, payload)
+            payload = {**body, "id": addr_id, "access_key": access_key, "is_global": True, "created_at": now_ist_str()}
+            _save_key_bound_address(access_key, uid, addr_id, payload)
             self._send_json(200, {"success": True, "id": addr_id})
             return
 
@@ -3040,6 +3181,12 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
             return
 
         if p == "/api/cart/import_group":
+            access_key, uid = _resolve_access_key_and_uid(self.headers)
+            link = str(body.get("link") or body.get("url") or "").strip()
+            if not link:
+                self._send_json(200, {"success": False, "error": "Group cart import requires a live Swiggy group session."})
+                return
+            save_child(f"carts/{uid}", "last_group_link", {"link": link, "access_key": access_key, "at": now_ist_str()})
             self._send_json(200, {"success": False, "error": "Group cart import requires a live Swiggy group session."})
             return
 
