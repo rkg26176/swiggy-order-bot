@@ -22,6 +22,8 @@ import urllib.parse
 from urllib import request as urlrequest
 import zipfile
 
+import firebase_admin
+from firebase_admin import credentials, db as firebase_db
 import qrcode
 from telegram import (
     BotCommand,
@@ -132,18 +134,83 @@ def styled_inline_btn(text: str, style: str | None = None, **kwargs: Any) -> Inl
     return InlineKeyboardButton(text=text, **kwargs)
 
 
-# Optional Firebase Admin SDK init (if service account env is provided)
+# ─── FIREBASE ADMIN INIT (INTEGRATED) ───
 _FIREBASE_ADMIN_READY = False
-try:
-    import firebase_admin
-    from firebase_admin import credentials, db as firebase_db
 
-    if not firebase_admin._apps and FIREBASE_DB_URL:
-        cred_path = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
-        if cred_path and os.path.exists(cred_path):
-            firebase_admin.initialize_app(credentials.Certificate(cred_path), {"databaseURL": FIREBASE_DB_URL})
+
+def _build_env_cred_dict() -> dict[str, Any] | None:
+    env_json = os.getenv("FIREBASE_CRED_JSON", "").strip()
+    if env_json:
+        cred_dict = json.loads(env_json)
+        if isinstance(cred_dict.get("private_key"), str):
+            cred_dict["private_key"] = cred_dict["private_key"].replace("\\n", "\n")
+        return cred_dict
+    priv = os.getenv("FIREBASE_PRIVATE_KEY", "").strip()
+    proj = os.getenv("FIREBASE_PROJECT_ID", "").strip() or FIREBASE_PROJECT_ID
+    client_email = os.getenv("FIREBASE_CLIENT_EMAIL", "").strip()
+    if priv and client_email and proj:
+        return {
+            "type": "service_account",
+            "project_id": proj,
+            "client_email": client_email,
+            "private_key": priv.replace("\\n", "\n"),
+            "token_uri": "https://oauth2.googleapis.com/token",
+        }
+    return None
+
+
+def init_firebase(db_url: str, default_cred_dict: dict[str, Any] | None = None, defaults: dict[str, Any] | None = None) -> None:
+    global _FIREBASE_ADMIN_READY
+    clean_url = (db_url or "").strip().rstrip("/")
+    if not clean_url:
+        return
+    if not firebase_admin._apps:
+        cred_dict = _build_env_cred_dict()
+        if cred_dict is None and default_cred_dict:
+            cred_dict = dict(default_cred_dict)
+            if isinstance(cred_dict.get("private_key"), str):
+                cred_dict["private_key"] = cred_dict["private_key"].replace("\\n", "\n")
+        if cred_dict:
+            cred = credentials.Certificate(cred_dict)
+            firebase_admin.initialize_app(cred, {"databaseURL": clean_url})
             _FIREBASE_ADMIN_READY = True
-except Exception:
+        else:
+            cred_path = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
+            if cred_path and os.path.exists(cred_path):
+                firebase_admin.initialize_app(credentials.Certificate(cred_path), {"databaseURL": clean_url})
+                _FIREBASE_ADMIN_READY = True
+
+    if _FIREBASE_ADMIN_READY and defaults:
+        for path, val in defaults.items():
+            ref = firebase_db.reference(path.strip("/"))
+            if ref.get() is None:
+                ref.set(val)
+
+
+def save_set(path: str, data: Any) -> None:
+    fb_ref(path).set(data)
+
+
+def save_update(path: str, patch: dict[str, Any]) -> None:
+    fb_ref(path).update(patch)
+
+
+def save_child(parent_path: str, child_key: str, data: Any) -> None:
+    fb_ref(parent_path).child(str(child_key)).set(data)
+
+
+try:
+    init_firebase(
+        FIREBASE_DB_URL,
+        None,
+        defaults={
+            "config/upi": {"upi_id": "merchant@upi"},
+            "config/order_fee": {"fee": 0.0},
+            "config/proxies": {"list": [], "count": 0},
+        },
+    )
+except Exception as e:
+    logger.warning(f"Firebase Admin init skipped/failed: {e}")
     _FIREBASE_ADMIN_READY = False
 
 
@@ -243,12 +310,15 @@ def save_proxy_pool(proxy_list: List[str]) -> List[str]:
         if norm and norm not in seen:
             seen.add(norm)
             clean.append(norm)
-    fb_ref("config/proxies").set({
-        "list": clean,
-        "count": len(clean),
-        "updatedBy": ADMIN_CHAT_ID,
-        "updatedAt": datetime.now(timezone.utc).isoformat(),
-    })
+    save_set(
+        "config/proxies",
+        {
+            "list": clean,
+            "count": len(clean),
+            "updatedBy": ADMIN_CHAT_ID,
+            "updatedAt": datetime.now(timezone.utc).isoformat(),
+        },
+    )
     return clean
 
 
@@ -521,7 +591,7 @@ def extract_json_sessions_from_upload(filename: str, data: bytes) -> list[dict[s
     return sessions
 
 
-# ─── STORAGE LAYER (RTDB + FIRESTORE REST FALLBACK) ───
+# ─── STORAGE LAYER (FIREBASE ADMIN RTDB + REST FALLBACK) ───
 _MEM_STORE: dict[str, Any] = {
     "config": {
         "upi_id": "merchant@upi",
@@ -530,12 +600,16 @@ _MEM_STORE: dict[str, Any] = {
         "proxies": {"list": [], "count": 0},
     },
     "bot_promo_coupons": {},
+    "coupon_orders": {},
+    "wallet_receipts": {},
     "wallet_deposits": {},
     "used_utrs": {},
     "users": {},
     "bot_users": {},
     "wallets": {},
     "access_keys": {},
+    "sessions": {},
+    "active_sessions": {},
 }
 
 
@@ -609,8 +683,8 @@ class StoreNode:
         if _FIREBASE_ADMIN_READY:
             try:
                 return firebase_db.reference(self.path).get()
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning(f"RTDB get error ({self.path}): {e}")
         if FIREBASE_DB_URL:
             try:
                 req = urlrequest.Request(_rtdb_url(self.path), method="GET")
@@ -647,8 +721,8 @@ class StoreNode:
             try:
                 firebase_db.reference(self.path).set(value)
                 return
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning(f"RTDB set error ({self.path}): {e}")
         if FIREBASE_DB_URL:
             try:
                 data = json.dumps(value).encode("utf-8")
@@ -699,6 +773,9 @@ def fb_ref(path: str) -> StoreNode:
 def list_all_user_ids() -> list[str]:
     ids: set[str] = set()
     for bucket in ("bot_users", "users"):
+        node_val = fb_ref(bucket).get()
+        if isinstance(node_val, dict):
+            ids.update(str(k) for k in node_val.keys())
         mem = _MEM_STORE.get(bucket) or {}
         if isinstance(mem, dict):
             ids.update(str(k) for k in mem.keys())
@@ -729,12 +806,15 @@ def get_active_upi_id() -> str:
 
 def set_active_upi_id(new_upi_id: str) -> str:
     clean = (new_upi_id or "").strip()
-    fb_ref("config/upi").set({
-        "upi_id": clean,
-        "updatedBy": ADMIN_CHAT_ID,
-        "updatedAt": datetime.now(timezone.utc).isoformat(),
-    })
-    fb_ref("config/upi_id").set(clean)
+    save_set(
+        "config/upi",
+        {
+            "upi_id": clean,
+            "updatedBy": ADMIN_CHAT_ID,
+            "updatedAt": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+    save_set("config/upi_id", clean)
     return clean
 
 
@@ -753,8 +833,16 @@ def get_order_fee() -> float:
 
 def set_order_fee(fee: float) -> float:
     clean = round(float(fee), 2)
-    fb_ref("config/order_fee").set({"fee": clean, "updatedAt": datetime.now(timezone.utc).isoformat()})
+    save_set("config/order_fee", {"fee": clean, "updatedAt": datetime.now(timezone.utc).isoformat()})
     return clean
+
+
+def _deterministic_access_key(user_id: int) -> str:
+    digest = hashlib.sha256(f"gbx_swg_key:{int(user_id)}".encode("utf-8")).digest()
+    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    p1 = "".join(alphabet[digest[i] % len(alphabet)] for i in range(4))
+    p2 = "".join(alphabet[digest[4 + i] % len(alphabet)] for i in range(3))
+    return f"GBX-SWG-{p1}-{p2}"
 
 
 def get_or_create_user_access_key(user_id: int) -> str:
@@ -764,17 +852,39 @@ def get_or_create_user_access_key(user_id: int) -> str:
     if re.fullmatch(r"GBX-SWG-[A-Z0-9]{4}-[A-Z0-9]{3}", existing):
         key = existing
     else:
-        alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-        part1 = "".join(secrets.choice(alphabet) for _ in range(4))
-        part2 = "".join(secrets.choice(alphabet) for _ in range(3))
-        key = f"GBX-SWG-{part1}-{part2}"
-        ref.update({"access_key": key, "user_id": int(user_id), "telegramUserId": str(user_id)})
-    fb_ref(f"access_keys/{key}").update({"key": key, "user_id": int(user_id), "telegramUserId": str(user_id), "ownerKey": f"tg_{user_id}", "active": True})
-    fb_ref(f"users/{user_id}").update({"access_key": key, "user_id": int(user_id), "telegramUserId": str(user_id), "ownerKey": f"tg_{user_id}"})
+        key = _deterministic_access_key(user_id)
+        save_update(
+            f"bot_users/{user_id}",
+            {"access_key": key, "user_id": int(user_id), "telegramUserId": str(user_id)},
+        )
+    save_update(
+        f"access_keys/{key}",
+        {
+            "key": key,
+            "user_id": int(user_id),
+            "telegramUserId": str(user_id),
+            "ownerKey": f"tg_{user_id}",
+            "active": True,
+        },
+    )
+    save_update(
+        f"users/{user_id}",
+        {
+            "access_key": key,
+            "user_id": int(user_id),
+            "telegramUserId": str(user_id),
+            "ownerKey": f"tg_{user_id}",
+        },
+    )
     return key
 
 
-def credit_user_wallet(user_id: int, amount: float) -> tuple[float, float]:
+def append_wallet_receipt(user_id: int, entry: dict[str, Any]) -> None:
+    receipt_id = str(entry.get("order_id") or entry.get("txid") or f"RCP{int(time.time())}")
+    save_child(f"wallet_receipts/{user_id}", receipt_id, entry)
+
+
+def credit_user_wallet(user_id: int, amount: float, source: str = "deposit", ref_id: str = "") -> tuple[float, float]:
     uref = fb_ref(f"users/{user_id}")
     bref = fb_ref(f"bot_users/{user_id}")
     wref = fb_ref(f"wallets/{user_id}")
@@ -783,9 +893,20 @@ def credit_user_wallet(user_id: int, amount: float) -> tuple[float, float]:
     b = bref.get() or {}
     prev_bal = round(float(w.get("balance", u.get("wallet_balance", b.get("balance", 0.0)))), 2)
     new_bal = round(prev_bal + float(amount), 2)
-    uref.update({"wallet_balance": new_bal, "user_id": int(user_id)})
-    bref.update({"user_id": int(user_id), "wallet_balance": new_bal, "balance": new_bal})
-    wref.update({"balance": new_bal, "updatedAt": datetime.now(timezone.utc).isoformat()})
+    save_update(f"users/{user_id}", {"wallet_balance": new_bal, "user_id": int(user_id)})
+    save_update(f"bot_users/{user_id}", {"user_id": int(user_id), "wallet_balance": new_bal, "balance": new_bal})
+    save_update(f"wallets/{user_id}", {"balance": new_bal, "updatedAt": datetime.now(timezone.utc).isoformat()})
+    append_wallet_receipt(
+        user_id,
+        {
+            "order_id": ref_id or f"WAL{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}{secrets.token_hex(2).upper()}",
+            "source": source,
+            "amount": round(float(amount), 2),
+            "previous_balance": prev_bal,
+            "new_balance": new_bal,
+            "created_at": now_ist_str(),
+        },
+    )
     return prev_bal, new_bal
 
 
@@ -819,7 +940,7 @@ def create_bot_promo_coupon(amount: float, max_users: int) -> dict[str, Any]:
         "is_active": True,
         "created_at": now_iso,
     }
-    fb_ref(f"bot_promo_coupons/{code}").set(data)
+    save_set(f"bot_promo_coupons/{code}", data)
     return data
 
 
@@ -841,23 +962,37 @@ def redeem_bot_promo_coupon(user_id: int, raw_code: str) -> dict[str, Any]:
     max_users = int(coupon.get("max_users", 0))
     claimed_count = int(coupon.get("claimed_count", len(claimed_by)))
     if claimed_count >= max_users:
-        cref.update({"is_active": False})
+        save_update(f"bot_promo_coupons/{clean_code}", {"is_active": False})
         return {"ok": False, "reason": "This coupon has reached its maximum user claim limit."}
     amount = round(float(coupon.get("amount", 0.0)), 2)
     now_iso = datetime.now(timezone.utc).isoformat()
+    order_id = f"CPN{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}{secrets.token_hex(2).upper()}"
     new_claimed_count = claimed_count + 1
     updates: dict[str, Any] = {
-        f"claimed_by/{user_id}": {"user_id": user_id, "amount": amount, "claimed_at": now_iso},
+        f"claimed_by/{user_id}": {"user_id": user_id, "amount": amount, "order_id": order_id, "claimed_at": now_iso},
         "claimed_count": new_claimed_count,
     }
     if new_claimed_count >= max_users:
         updates["is_active"] = False
-    cref.update(updates)
-    prev_avail, new_avail = credit_user_wallet(user_id, amount)
+    save_update(f"bot_promo_coupons/{clean_code}", updates)
+    save_child(
+        "coupon_orders",
+        order_id,
+        {
+            "order_id": order_id,
+            "user_id": int(user_id),
+            "code": clean_code,
+            "amount": amount,
+            "claimed_at": now_iso,
+            "claimed_at_ist": now_ist_str(),
+        },
+    )
+    prev_avail, new_avail = credit_user_wallet(user_id, amount, source="coupon_redeem", ref_id=order_id)
     u = fb_ref(f"users/{user_id}").get() or {}
     ref_bal = float(u.get("referral_earnings", 0.0))
     return {
         "ok": True,
+        "order_id": order_id,
         "code": clean_code,
         "amount": amount,
         "previous_available_balance": prev_avail,
@@ -933,7 +1068,7 @@ def create_payment_session(
         "submitted_at": "",
         "verified_at": "",
     }
-    deps_ref.child(txid).set(session_data)
+    save_child("wallet_deposits", txid, session_data)
     return session_data, cancelled_txids
 
 
@@ -1127,7 +1262,7 @@ async def send_upi_qr(update: Update, context: ContextTypes.DEFAULT_TYPE, amount
         except TelegramError:
             pass
     sent_msg = await context.bot.send_photo(chat_id=chat.id, photo=qr_bio, caption=caption, parse_mode="HTML")
-    fb_ref(f"wallet_deposits/{txid}").update({"qr_message_id": sent_msg.message_id})
+    save_update(f"wallet_deposits/{txid}", {"qr_message_id": sent_msg.message_id})
 
 
 # ─── COMMANDS & HANDLERS ───
@@ -1145,8 +1280,9 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             parse_mode="HTML",
         )
         return
-    fb_ref(f"bot_users/{user.id}").update({"user_id": user.id, "username": user.username or "", "verified": True})
-    fb_ref(f"users/{user.id}").update({"user_id": user.id, "username": user.username or ""})
+    key = get_or_create_user_access_key(user.id)
+    save_update(f"bot_users/{user.id}", {"user_id": user.id, "username": user.username or "", "verified": True, "access_key": key})
+    save_update(f"users/{user.id}", {"user_id": user.id, "username": user.username or "", "access_key": key})
     await update.message.reply_text(
         format_welcome_message(user.id),
         reply_markup=build_main_menu_keyboard(),
@@ -1197,8 +1333,9 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await query.answer("Please join all required channels and groups first.", show_alert=True)
             return
         clear_pending_states(context)
-        fb_ref(f"bot_users/{user.id}").update({"user_id": user.id, "username": user.username or "", "verified": True})
-        fb_ref(f"users/{user.id}").update({"user_id": user.id, "username": user.username or ""})
+        key = get_or_create_user_access_key(user.id)
+        save_update(f"bot_users/{user.id}", {"user_id": user.id, "username": user.username or "", "verified": True, "access_key": key})
+        save_update(f"users/{user.id}", {"user_id": user.id, "username": user.username or "", "access_key": key})
         await query.answer("Verification successful!")
         await context.bot.send_message(
             chat_id=query.message.chat.id,
@@ -1271,17 +1408,20 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 if isinstance(used_entry, dict) and used_entry.get("txid") not in (None, txid):
                     await query.answer("This UTR was already approved for another transaction!", show_alert=True)
                     return
-                fb_ref(f"used_utrs/{utr}").set({
-                    "utr": utr,
-                    "txid": txid,
-                    "user_id": target_uid,
-                    "amount": amount,
-                    "approved_at": processed_str,
-                })
-            prev_bal, new_bal = credit_user_wallet(target_uid, amount)
+                save_set(
+                    f"used_utrs/{utr}",
+                    {
+                        "utr": utr,
+                        "txid": txid,
+                        "user_id": target_uid,
+                        "amount": amount,
+                        "approved_at": processed_str,
+                    },
+                )
+            prev_bal, new_bal = credit_user_wallet(target_uid, amount, source="deposit", ref_id=txid)
             dep["status"] = "approved"
             dep["verified_at"] = processed_str
-            dep_ref.update({"status": "approved", "verified_at": processed_str, "approved_by": user.id})
+            save_update(f"wallet_deposits/{txid}", {"status": "approved", "verified_at": processed_str, "approved_by": user.id})
             await query.answer("Deposit approved & balance credited!")
             try:
                 await query.edit_message_text(
@@ -1306,7 +1446,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
         dep["status"] = "rejected"
         dep["verified_at"] = processed_str
-        dep_ref.update({"status": "rejected", "verified_at": processed_str, "rejected_by": user.id})
+        save_update(f"wallet_deposits/{txid}", {"status": "rejected", "verified_at": processed_str, "rejected_by": user.id})
         await query.answer("Deposit rejected.")
         try:
             await query.edit_message_text(
@@ -1464,14 +1604,18 @@ async def handle_bulk_upload(update: Update, context: ContextTypes.DEFAULT_TYPE)
         merged_by_key[k] = s
 
     merged_list = list(merged_by_key.values())
-    fb_ref(f"bot_users/{user.id}").update({
-        "accounts_count": len(merged_list),
-        "sessions_json": json.dumps(merged_list, ensure_ascii=False),
-    })
-    fb_ref(f"users/{user.id}").update({
-        "accounts_count": len(merged_list),
-        "sessions_json": json.dumps(merged_list, ensure_ascii=False),
-    })
+    save_update(
+        f"bot_users/{user.id}",
+        {"accounts_count": len(merged_list), "sessions_json": json.dumps(merged_list, ensure_ascii=False)},
+    )
+    save_update(
+        f"users/{user.id}",
+        {"accounts_count": len(merged_list), "sessions_json": json.dumps(merged_list, ensure_ascii=False)},
+    )
+    for s in merged_list:
+        mob = re.sub(r"\D", "", str(s.get("mobile") or s.get("phone") or ""))[-10:]
+        if mob:
+            save_child(f"sessions/{user.id}", mob, {**s, "mobile": mob, "name": str(s.get("name") or s.get("customerName") or "GBX")})
     clear_pending_states(context)
     await update.message.reply_text(
         "✅ <b>Bulk Login Completed</b>\n\n"
@@ -1500,8 +1644,11 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             )
         elif raw_text == MENU_TEXT_WALLET:
             stats = get_user_stats(user.id)
+            receipts = fb_ref(f"wallet_receipts/{user.id}").get()
+            rec_count = len(receipts) if isinstance(receipts, dict) else 0
+            msg = format_wallet_message(stats) + f"\n\n🧾 <b>Wallet Receipts:</b> <b>{rec_count}</b>"
             await update.message.reply_text(
-                format_wallet_message(stats),
+                msg,
                 reply_markup=build_wallet_keyboard(),
                 parse_mode="HTML",
             )
@@ -1670,7 +1817,7 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
         now_ts = int(time.time())
         if now_ts > int(dep.get("expires_at", 0)):
-            dep_ref.update({"status": "expired"})
+            save_update(f"wallet_deposits/{txid}", {"status": "expired"})
             context.user_data.pop("awaiting_utr_txid", None)
             await update.message.reply_text(
                 "⌛ <b>Payment Session Expired</b>\n\nPlease create a new top-up QR from <b>💰 Wallet</b>.",
@@ -1688,11 +1835,11 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             return
 
         attempts = int(dep.get("attempts", 0)) + 1
-        dep_ref.update({"attempts": attempts, "last_recheck_ts": now_ts})
+        save_update(f"wallet_deposits/{txid}", {"attempts": attempts, "last_recheck_ts": now_ts})
 
         if not UTR_RE.fullmatch(raw_text):
             if attempts >= MAX_UTR_ATTEMPTS:
-                dep_ref.update({"status": "failed"})
+                save_update(f"wallet_deposits/{txid}", {"status": "failed"})
                 context.user_data.pop("awaiting_utr_txid", None)
                 await update.message.reply_text(
                     "❌ <b>Maximum Attempts Reached</b>\n\nThis session has been closed. Please start a new top-up from <b>💰 Wallet</b>.",
@@ -1707,7 +1854,7 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
         if isinstance(fb_ref(f"used_utrs/{raw_text}").get(), dict):
             if attempts >= MAX_UTR_ATTEMPTS:
-                dep_ref.update({"status": "failed"})
+                save_update(f"wallet_deposits/{txid}", {"status": "failed"})
                 context.user_data.pop("awaiting_utr_txid", None)
             await update.message.reply_text(
                 "⚠️ <b>Duplicate UTR Detected</b>\n\nThis UTR has already been used. Please enter a unique 12-digit UTR.",
@@ -1719,7 +1866,7 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         dep["utr"] = raw_text
         dep["status"] = "utr_submitted"
         dep["submitted_at"] = submitted_str
-        dep_ref.update({"utr": raw_text, "status": "utr_submitted", "submitted_at": submitted_str})
+        save_update(f"wallet_deposits/{txid}", {"utr": raw_text, "status": "utr_submitted", "submitted_at": submitted_str})
         context.user_data.pop("awaiting_utr_txid", None)
 
         await update.message.reply_text(
@@ -1742,7 +1889,7 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 ]
             ]),
         )
-        dep_ref.update({"admin_approval_message_id": admin_msg.message_id})
+        save_update(f"wallet_deposits/{txid}", {"admin_approval_message_id": admin_msg.message_id})
         return
 
     if context.user_data.get("awaiting_promo_coupon"):
@@ -1756,6 +1903,7 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         clear_pending_states(context)
         await update.message.reply_text(
             "🎉 <b>Coupon Claimed Successfully</b>\n\n"
+            f"📦 <b>Receipt Order ID:</b> <code>{html.escape(str(res.get('order_id', '')))}</code>\n\n"
             f"🎟️ <b>Code:</b> <code>{html.escape(res['code'])}</code>\n\n"
             f"💵 <b>Amount Credited:</b> <b>₹{res['amount']:.2f}</b>\n\n"
             f"💰 <b>Total Balance:</b> <b>₹{res['total_balance']:.2f}</b>",
@@ -1774,6 +1922,39 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 
 # ─── MINI WEB HTTP SERVER (RUNS ON RAILWAY $PORT INSIDE bot.py) ───
+def _resolve_uid_from_key(raw_key: str) -> str:
+    k = (raw_key or "").strip().upper()
+    if not k:
+        return "guest"
+    acc = fb_ref(f"access_keys/{k}").get()
+    if isinstance(acc, dict) and acc.get("telegramUserId"):
+        return str(acc["telegramUserId"])
+    return k
+
+
+def _get_user_sessions(uid: str) -> List[Dict[str, Any]]:
+    node = fb_ref(f"sessions/{uid}").get()
+    out: List[Dict[str, Any]] = []
+    if isinstance(node, dict):
+        for mob, sess in node.items():
+            if isinstance(sess, dict):
+                clean_m = re.sub(r"\D", "", str(sess.get("mobile") or mob))[-10:]
+                if clean_m:
+                    out.append({
+                        **sess,
+                        "mobile": clean_m,
+                        "name": str(sess.get("name") or sess.get("customerName") or "GBX"),
+                    })
+    if not out:
+        st = get_user_stats(int(uid)) if uid.isdigit() else {"sessions": []}
+        for s in st.get("sessions") or []:
+            if isinstance(s, dict):
+                clean_m = re.sub(r"\D", "", str(s.get("mobile") or s.get("phone") or ""))[-10:]
+                if clean_m:
+                    out.append({**s, "mobile": clean_m, "name": str(s.get("name") or s.get("customerName") or "GBX")})
+    return out
+
+
 class MiniWebHandler(SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=BASE_DIR, **kwargs)
@@ -1804,13 +1985,32 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
                 self.path = "/style.css"
                 return super().do_GET()
         if p == "/health":
-            self._send_json(200, {"ok": True, "service": "gbx-swiggy-pro-bot-web", "ts": int(time.time())})
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "service": "gbx-swiggy-pro-bot-web",
+                    "firebase_admin_ready": _FIREBASE_ADMIN_READY,
+                    "ts": int(time.time()),
+                },
+            )
             return
         if p == "/api/maintenance":
             self._send_json(200, {"success": True, "maintenance": False})
             return
+        uid = _resolve_uid_from_key(self.headers.get("X-User-Key", ""))
         if p == "/api/sessions":
-            self._send_json(200, {"success": True, "sessions": []})
+            sessions = _get_user_sessions(uid)
+            active = fb_ref(f"active_sessions/{uid}").get()
+            self._send_json(200, {"success": True, "sessions": sessions, "active_mobile": str(active or "")})
+            return
+        if p.startswith("/api/profile/"):
+            mob = re.sub(r"\D", "", p.rsplit("/", 1)[-1])[-10:]
+            sess = fb_ref(f"sessions/{uid}/{mob}").get()
+            if not isinstance(sess, dict):
+                self._send_json(200, {"success": False, "expired": True})
+                return
+            self._send_json(200, {"success": True, "expired": False, "profile": {**sess, "mobile": mob}})
             return
         if p.startswith("/api/auth/validate_key/"):
             key = p.rsplit("/", 1)[-1].upper()
@@ -1819,7 +2019,25 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
             self._send_json(200, {"valid": valid, "access_key": key if valid else ""})
             return
         if p == "/api/me":
-            self._send_json(200, {"success": True, "balance": 0.0, "fee": get_order_fee(), "min_deposit": MIN_WALLET_TOPUP, "is_owner": False})
+            bal = 0.0
+            receipts: List[Dict[str, Any]] = []
+            if uid.isdigit():
+                st = get_user_stats(int(uid))
+                bal = float(st["total_balance"])
+                r_node = fb_ref(f"wallet_receipts/{uid}").get()
+                if isinstance(r_node, dict):
+                    receipts = list(r_node.values())
+            self._send_json(
+                200,
+                {
+                    "success": True,
+                    "balance": bal,
+                    "fee": get_order_fee(),
+                    "min_deposit": MIN_WALLET_TOPUP,
+                    "receipts": receipts,
+                    "is_owner": uid == str(ADMIN_CHAT_ID),
+                },
+            )
             return
         return super().do_GET()
 
@@ -1833,16 +2051,119 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
         except Exception:
             body = {}
 
+        uid = _resolve_uid_from_key(self.headers.get("X-User-Key", ""))
+
         if p == "/api/auth/validate_webapp":
             init_data = str(body.get("init_data") or "")
             m = re.search(r'"id"\s*:\s*(\d+)', init_data)
             if m:
-                uid = int(m.group(1))
-                key = get_or_create_user_access_key(uid)
-                self._send_json(200, {"valid": True, "access_key": key, "telegramUserId": str(uid)})
+                t_uid = int(m.group(1))
+                key = get_or_create_user_access_key(t_uid)
+                self._send_json(200, {"valid": True, "access_key": key, "telegramUserId": str(t_uid)})
                 return
             self._send_json(200, {"valid": True, "access_key": "GBX-SWG-WEB0-001"})
             return
+
+        if p == "/api/auth/import_json":
+            raw_payload = body.get("json_data") if isinstance(body.get("json_data"), dict) else body
+            if isinstance(body.get("json_data"), str):
+                parsed_list = extract_json_sessions_from_upload("import.json", body["json_data"].encode("utf-8"))
+                raw_payload = parsed_list[0] if parsed_list else body
+            mobile = re.sub(r"\D", "", str(raw_payload.get("mobile") or raw_payload.get("phone") or ""))[-10:]
+            if not mobile:
+                self._send_json(200, {"success": False, "error": "Mobile number not found in JSON."})
+                return
+            name = str(raw_payload.get("name") or raw_payload.get("customerName") or "GBX").strip() or "GBX"
+            record = {
+                **raw_payload,
+                "mobile": mobile,
+                "name": name,
+                "login_mode": "json",
+                "updatedAt": datetime.now(timezone.utc).isoformat(),
+            }
+            save_child(f"sessions/{uid}", mobile, record)
+            save_set(f"active_sessions/{uid}", mobile)
+            self._send_json(200, {"success": True, "mobile": mobile, "name": name, "session": record})
+            return
+
+        if p == "/api/auth/send_otp":
+            mobile = re.sub(r"\D", "", str(body.get("mobile") or ""))[-10:]
+            if len(mobile) != 10:
+                self._send_json(400, {"success": False, "error": "Valid 10-digit mobile number required."})
+                return
+            pool = get_proxy_pool()
+            with ProxyPinScope(pool, mobile) as pinned:
+                url = f"https://profile.swiggy.com/api/v3/app/sms_otp?mobile={mobile}"
+                req = urlrequest.Request(
+                    url,
+                    method="GET",
+                    headers={
+                        "User-Agent": "Swiggy-Android/4.68.0 (Android 14; Pixel 8 Pro)",
+                        "Accept": "application/json",
+                    },
+                )
+                try:
+                    with urlrequest.urlopen(req, timeout=12) as resp:
+                        data = json.loads(resp.read().decode("utf-8") or "{}")
+                    tid = str(data.get("tid") or "")
+                    sid = str(data.get("sid") or "")
+                    save_child(f"otp_pending/{uid}", mobile, {"mobile": mobile, "tid": tid, "sid": sid, "proxy": pinned})
+                    ok = int(data.get("statusCode", 0)) == 0
+                    self._send_json(200, {"success": ok, "sid": sid, "tid": tid, "error": data.get("statusMessage") or ""})
+                except Exception as e:
+                    self._send_json(200, {"success": False, "error": f"OTP request blocked/failed: {e}"})
+            return
+
+        if p == "/api/auth/verify_otp":
+            mobile = re.sub(r"\D", "", str(body.get("mobile") or ""))[-10:]
+            otp = str(body.get("otp") or "").strip()
+            if len(mobile) != 10 or not otp:
+                self._send_json(400, {"success": False, "error": "Mobile and OTP are required."})
+                return
+            pend = fb_ref(f"otp_pending/{uid}/{mobile}").get() or {}
+            payload = json.dumps({"otp": otp, "cloningSignalsData": {"packageName": "in.swiggy.android"}}).encode("utf-8")
+            req = urlrequest.Request(
+                "https://profile.swiggy.com/api/v3/app/login/verify?otp_source=Sms-manual",
+                data=payload,
+                method="POST",
+                headers={
+                    "User-Agent": "Swiggy-Android/4.68.0 (Android 14; Pixel 8 Pro)",
+                    "Accept": "application/json",
+                    "Content-Type": "application/json",
+                    "tid": str(body.get("tid") or pend.get("tid") or ""),
+                    "sid": str(body.get("sid") or pend.get("sid") or ""),
+                },
+            )
+            try:
+                with urlrequest.urlopen(req, timeout=12) as resp:
+                    data = json.loads(resp.read().decode("utf-8") or "{}")
+                inner = data.get("data") if isinstance(data.get("data"), dict) else {}
+                if int(data.get("statusCode", -1)) != 0:
+                    self._send_json(200, {"success": False, "error": data.get("statusMessage") or "Invalid OTP."})
+                    return
+                name = str(inner.get("name") or inner.get("customerName") or "GBX").strip() or "GBX"
+                record = {
+                    "mobile": mobile,
+                    "name": name,
+                    "tid": str(data.get("tid") or pend.get("tid") or ""),
+                    "sid": str(data.get("sid") or pend.get("sid") or ""),
+                    "token": str(data.get("tid") or pend.get("tid") or ""),
+                    "login_mode": "otp",
+                }
+                save_child(f"sessions/{uid}", mobile, record)
+                save_set(f"active_sessions/{uid}", mobile)
+                self._send_json(200, {"success": True, "mobile": mobile, "name": name, "session": record})
+            except Exception as e:
+                self._send_json(200, {"success": False, "error": f"OTP verify failed: {e}"})
+            return
+
+        if p == "/api/sessions/select":
+            mobile = re.sub(r"\D", "", str(body.get("mobile") or ""))[-10:]
+            if mobile:
+                save_set(f"active_sessions/{uid}", mobile)
+            self._send_json(200, {"success": True, "active_mobile": mobile})
+            return
+
         self._send_json(200, {"success": True})
 
     def log_message(self, format: str, *args: Any) -> None:
