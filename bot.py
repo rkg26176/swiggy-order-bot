@@ -82,10 +82,9 @@ SWIGGY_BASES = {
 
 LATE_NIGHT_OFFER_PAGE = "https://events.swiggy.com/pick-your-late-night-offer?utm_source=app&utm_medium=share"
 LATE_NIGHT_NOTIFY_URL = "https://events.swiggy.com/api/notify"
-
 BREAKFAST_OFFER_PAGE = "https://events.swiggy.com/book-your-offer?utm_source=app&utm_medium=share"
 BREAKFAST_NOTIFY_URL = "https://events.swiggy.com/api/notify"
-BREAKFAST_SLOT_DEFAULT = 4
+BREAKFAST_SLOT_VALUE = 4  # 1, 2, 3, 4 (4th breakfast offer)
 BREAKFAST_EVENT_UA = (
     "Mozilla/5.0 (Linux; Android 15; V2356 Build/AP3A.240905.015.A2; wv) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 "
@@ -1146,8 +1145,6 @@ def claim_late_night_for_session(uid: str, mobile: str, slot: int = 1) -> Dict[s
     return {"mobile": clean_m, "success": True, "status": "claimed", "message": "Claimed for tonight"}
 
 
-
-
 # ─── BREAKFAST OFFER CAMPAIGN & CLAIM ENGINE ───
 _breakfast_campaign_cache: Dict[str, Any] = {"campaign": "", "expires_at": 0.0}
 
@@ -1168,7 +1165,7 @@ def resolve_breakfast_campaign() -> str:
     nd = json.loads(m.group(1))
     prefix = ""
     boundaries: List[Dict[str, Any]] = []
-    server_time = None
+    server_time = ""
 
     def _walk(obj: Any) -> None:
         nonlocal prefix, boundaries, server_time
@@ -1176,17 +1173,17 @@ def resolve_breakfast_campaign() -> str:
             for x in obj:
                 _walk(x)
         elif isinstance(obj, dict):
-            if obj.get("notifyCampaignIdPrefix") and not prefix:
-                prefix = str(obj["notifyCampaignIdPrefix"])
+            if "notifyCampaignIdPrefix" in obj and not prefix:
+                prefix = str(obj.get("notifyCampaignIdPrefix") or "")
                 boundaries = obj.get("dayBoundaries") if isinstance(obj.get("dayBoundaries"), list) else []
-            if obj.get("serverCurrentTime") and not server_time:
-                server_time = obj.get("serverCurrentTime")
+            if "serverCurrentTime" in obj and not server_time:
+                server_time = str(obj.get("serverCurrentTime") or "")
             for v in obj.values():
                 _walk(v)
 
     _walk(nd)
     if not server_time:
-        server_time = ((nd.get("props") or {}).get("pageProps") or {}).get("serverCurrentTime")
+        server_time = str(((nd.get("props") or {}).get("pageProps") or {}).get("serverCurrentTime") or "")
     if not prefix or not server_time or not boundaries:
         raise RuntimeError("Breakfast campaign metadata missing")
     now_dt = datetime.fromisoformat(str(server_time).replace("Z", "+00:00"))
@@ -1210,7 +1207,7 @@ def resolve_breakfast_campaign() -> str:
     return campaign
 
 
-def claim_breakfast_for_session(uid: str, mobile: str, slot: int = BREAKFAST_SLOT_DEFAULT) -> Dict[str, Any]:
+def claim_breakfast_for_session(uid: str, mobile: str, slot: int = BREAKFAST_SLOT_VALUE) -> Dict[str, Any]:
     clean_m = re.sub(r"\D", "", str(mobile or ""))[-10:]
     doc = fb_ref(f"sessions/{uid}/{clean_m}").get()
     if not isinstance(doc, dict) or not (doc.get("tid") or doc.get("token")):
@@ -1239,7 +1236,6 @@ def claim_breakfast_for_session(uid: str, mobile: str, slot: int = BREAKFAST_SLO
         headers["deviceid"] = device_id
         headers["swuid"] = device_id
 
-    slot_val = int(slot or BREAKFAST_SLOT_DEFAULT)
     pool = get_proxy_pool()
     with ProxyPinScope(pool, clean_m) as pinned:
         check_url = f"{BREAKFAST_NOTIFY_URL}?campaign={urllib.parse.quote(campaign)}"
@@ -1247,17 +1243,17 @@ def claim_breakfast_for_session(uid: str, mobile: str, slot: int = BREAKFAST_SLO
             req_chk = urlrequest.Request(check_url, headers=headers, method="GET")
             with _urlopen_with_proxy(req_chk, timeout=12, proxy_url=pinned) as r_chk:
                 chk_json = json.loads(r_chk.read().decode("utf-8", errors="ignore") or "{}")
-            if chk_json.get("shouldNotify") is True and chk_json.get("value") == slot_val:
+            if chk_json.get("shouldNotify") is True and chk_json.get("value") == int(slot):
                 save_child(
                     f"offer_claims/{uid}",
                     f"{clean_m}_breakfast",
-                    {"mobile": clean_m, "offer": "breakfast", "status": "already", "slot": slot_val, "campaign": campaign, "created_at": now_ist_str()},
+                    {"mobile": clean_m, "offer": "breakfast", "status": "already", "slot": int(slot), "campaign": campaign, "created_at": now_ist_str()},
                 )
                 return {"mobile": clean_m, "success": True, "status": "already", "message": "Already voted"}
         except Exception:
             pass
 
-        payload = json.dumps({"campaign": campaign, "value": slot_val}).encode("utf-8")
+        payload = json.dumps({"campaign": campaign, "value": int(slot) or BREAKFAST_SLOT_VALUE}).encode("utf-8")
         try:
             req_vote = urlrequest.Request(BREAKFAST_NOTIFY_URL, data=payload, headers=headers, method="POST")
             with _urlopen_with_proxy(req_vote, timeout=15, proxy_url=pinned) as r_vote:
@@ -1282,9 +1278,10 @@ def claim_breakfast_for_session(uid: str, mobile: str, slot: int = BREAKFAST_SLO
     save_child(
         f"offer_claims/{uid}",
         f"{clean_m}_breakfast",
-        {"mobile": clean_m, "offer": "breakfast", "status": "claimed", "slot": slot_val, "campaign": campaign, "created_at": now_ist_str()},
+        {"mobile": clean_m, "offer": "breakfast", "status": "claimed", "slot": int(slot), "campaign": campaign, "created_at": now_ist_str()},
     )
     return {"mobile": clean_m, "success": True, "status": "claimed", "message": "Claimed for breakfast"}
+
 
 
 # ─── WALLET, UPI, QR, ACCESS KEY & COUPON HELPERS ───
@@ -2636,31 +2633,11 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
             return
 
         if p.startswith("/api/addresses/"):
-            mob = re.sub(r"\D", "", urllib.parse.unquote(p.rsplit("/", 1)[-1]))[-10:]
+            mob = re.sub(r"\D", "", p.rsplit("/", 1)[-1])[-10:]
             node = fb_ref(f"addresses/{uid}").get()
             all_addrs = [v for v in node.values() if isinstance(v, dict)] if isinstance(node, dict) else []
             global_addrs = [a for a in all_addrs if a.get("is_global", True)]
             acct_addrs = [a for a in all_addrs if not a.get("is_global", True) and str(a.get("mobile") or "") == mob]
-            if mob:
-                sess = fb_ref(f"sessions/{uid}/{mob}").get()
-                if isinstance(sess, dict) and (sess.get("tid") or sess.get("token")):
-                    ok, _, data = _swiggy_http_json(
-                        f"{SWIGGY_BASES['profile']}/api/v1/address",
-                        method="GET",
-                        headers=build_swiggy_headers(mob, sess),
-                        phone_seed=mob,
-                        timeout=10,
-                    )
-                    if ok:
-                        raw_list = data.get("data") if isinstance(data.get("data"), list) else []
-                        existing_ids = {str(a.get("id") or a.get("address_id") or "") for a in acct_addrs}
-                        for item in raw_list:
-                            if not isinstance(item, dict):
-                                continue
-                            aid = str(item.get("id") or item.get("address_id") or "")
-                            if aid and aid in existing_ids:
-                                continue
-                            acct_addrs.append({**item, "id": aid, "mobile": mob, "is_global": False, "source": "swiggy"})
             self._send_json(
                 200,
                 {
@@ -2686,28 +2663,32 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
             first = (data.get("data") or [None])[0] if isinstance(data.get("data"), list) and data.get("data") else {}
             area_name = str(first.get("area") or first.get("locality") or "").strip()
             addr_text = str(first.get("formatted_address") or first.get("address") or "").strip()
-            if not area_name and lat and lng:
+            if (not area_name or not addr_text) and lat and lng:
                 try:
-                    n_req = urlrequest.Request(
-                        f"https://nominatim.openstreetmap.org/reverse?format=json&lat={urllib.parse.quote(lat)}&lon={urllib.parse.quote(lng)}",
+                    nom_req = urlrequest.Request(
+                        f"https://nominatim.openstreetmap.org/reverse?format=json&lat={urllib.parse.quote(str(lat))}&lon={urllib.parse.quote(str(lng))}",
                         headers={"User-Agent": "GBX-Swiggy-Pro/1.0"},
                     )
-                    with urlrequest.urlopen(n_req, timeout=8) as n_resp:
+                    with urlrequest.urlopen(nom_req, timeout=8) as n_resp:
                         n_data = json.loads(n_resp.read().decode("utf-8", errors="ignore") or "{}")
                     n_addr = n_data.get("address") if isinstance(n_data.get("address"), dict) else {}
-                    area_name = str(
+                    area_name = area_name or str(
                         n_addr.get("suburb") or n_addr.get("neighbourhood") or n_addr.get("city_district")
-                        or n_addr.get("town") or n_addr.get("city") or n_data.get("name") or "Current Location"
-                    ).strip()
-                    if not addr_text:
-                        addr_text = str(n_data.get("display_name") or area_name)
+                        or n_addr.get("town") or n_addr.get("city") or "Selected Area"
+                    )
+                    addr_text = addr_text or str(n_data.get("display_name") or area_name)
                 except Exception:
-                    area_name = "Current Location"
-            if not area_name:
-                area_name = "Current Location"
-            if not addr_text:
-                addr_text = area_name
-            self._send_json(200, {"success": True, "location": {"area": area_name, "address": addr_text}})
+                    pass
+            self._send_json(
+                200,
+                {
+                    "success": True,
+                    "location": {
+                        "area": area_name or "Selected Location",
+                        "address": addr_text or area_name or "Selected Location",
+                    },
+                },
+            )
             return
 
         if p in ("/api/location/search", "/api/location/autocomplete"):
@@ -2790,47 +2771,44 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
             return
 
         if p.startswith("/api/orders/"):
-            mob = re.sub(r"\D", "", urllib.parse.unquote(p.rsplit("/", 1)[-1]))[-10:]
+            mob = re.sub(r"\D", "", p.rsplit("/", 1)[-1])[-10:]
             node = fb_ref(f"orders/{uid}").get()
             orders = [
                 v for v in node.values()
                 if isinstance(v, dict) and (not mob or re.sub(r"\D", "", str(v.get("mobile") or ""))[-10:] == mob)
             ] if isinstance(node, dict) else []
-            seen_oids = {str(o.get("order_id") or "") for o in orders}
             if mob:
                 sess = fb_ref(f"sessions/{uid}/{mob}").get()
                 if isinstance(sess, dict) and (sess.get("tid") or sess.get("token")):
-                    ok, _, data = _swiggy_http_json(
-                        f"{SWIGGY_BASES['dash']}/api/v1/order/all?limit=15",
+                    ok, _, live_data = _swiggy_http_json(
+                        f"{SWIGGY_BASES['dash']}/api/v1/order/all?limit=20",
                         method="GET",
                         headers=build_swiggy_headers(mob, sess),
                         phone_seed=mob,
-                        timeout=10,
+                        timeout=12,
                     )
                     if ok:
-                        sw_orders = []
-                        if isinstance(data.get("data"), dict):
-                            sw_orders = data["data"].get("orders") or []
-                        elif isinstance(data.get("orders"), list):
-                            sw_orders = data["orders"]
-                        for o in sw_orders:
-                            if not isinstance(o, dict):
-                                continue
-                            oid = str(o.get("order_id") or o.get("id") or "")
-                            if oid and oid in seen_oids:
-                                continue
-                            seen_oids.add(oid)
-                            orders.append({
-                                "order_id": oid,
-                                "mobile": mob,
-                                "restaurant": str(o.get("restaurant_name") or o.get("restaurantName") or "Swiggy Order"),
-                                "amount": float(o.get("order_total") or o.get("net_total") or 0),
-                                "status_label": str(o.get("order_status") or o.get("status") or "Completed"),
-                                "items": o.get("order_items") or o.get("items") or [],
-                                "created_at": str(o.get("order_time") or o.get("created_at") or ""),
-                                "created_ts": float(o.get("order_time_ts") or 0),
-                                "source": "swiggy",
-                            })
+                        live_orders = (
+                            (live_data.get("data") or {}).get("orders")
+                            if isinstance(live_data.get("data"), dict)
+                            else live_data.get("orders")
+                        )
+                        if isinstance(live_orders, list):
+                            seen_ids = {str(o.get("order_id") or "") for o in orders}
+                            for lo in live_orders:
+                                if not isinstance(lo, dict):
+                                    continue
+                                oid = str(lo.get("order_id") or lo.get("id") or "")
+                                if oid and oid not in seen_ids:
+                                    seen_ids.add(oid)
+                                    orders.append({
+                                        **lo,
+                                        "order_id": oid,
+                                        "mobile": mob,
+                                        "restaurant": lo.get("restaurant_name") or lo.get("restaurant") or "Swiggy Order",
+                                        "amount": float(lo.get("order_total") or lo.get("amount") or 0),
+                                        "status_label": lo.get("order_status") or lo.get("status_label") or "Delivered",
+                                    })
             orders.sort(key=lambda x: float(x.get("created_ts") or 0), reverse=True)
             self._send_json(200, {"success": True, "orders": orders})
             return
@@ -3242,21 +3220,25 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
             return
 
         if p in ("/api/tools/night_claim", "/api/tools/breakfast_claim", "/api/tools/batch"):
-            action = "night" if p == "/api/tools/night_claim" else ("breakfast" if p == "/api/tools/breakfast_claim" else str(body.get("action") or "").lower())
-            if action not in ("night", "breakfast"):
+            action_name = str(body.get("action") or "").lower()
+            if p == "/api/tools/breakfast_claim" or (p == "/api/tools/batch" and action_name == "breakfast"):
+                worker_fn = claim_breakfast_for_session
+                default_slot = BREAKFAST_SLOT_VALUE
+            elif p == "/api/tools/night_claim" or (p == "/api/tools/batch" and action_name == "night"):
+                worker_fn = claim_late_night_for_session
+                default_slot = 1
+            else:
                 self._send_json(503, {"success": False, "disabled": True, "error": "Tool is currently OFF."})
                 return
             mobiles = body.get("mobiles") if isinstance(body.get("mobiles"), list) else []
-            default_slot = BREAKFAST_SLOT_DEFAULT if action == "breakfast" else 1
-            slot = int(body.get("slot") or body.get("value") or default_slot)
-            fn = claim_breakfast_for_session if action == "breakfast" else claim_late_night_for_session
+            slot = int(body.get("slot") or default_slot)
             results: List[Dict[str, Any]] = []
             if mobiles:
                 with ThreadPoolExecutor(max_workers=min(8, len(mobiles))) as ex:
-                    futs = [ex.submit(fn, uid, m, slot) for m in mobiles]
+                    futs = [ex.submit(worker_fn, uid, m, slot) for m in mobiles]
                     for fut in as_completed(futs):
                         results.append(fut.result())
-            self._send_json(200, {"success": True, "offer": action, "results": results})
+            self._send_json(200, {"success": True, "results": results})
             return
 
         if p.startswith("/api/tools/"):
