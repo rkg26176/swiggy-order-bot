@@ -1,4 +1,4 @@
-const CACHE_NAME = 'gbx-swiggy-pro-v3';
+const CACHE_NAME = 'gbx-swiggy-pro-v4';
 const ASSETS = [
   './',
   './index.html',
@@ -35,15 +35,23 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
   if (url.pathname.startsWith('/api/')) return;
 
-  const isStaticDocOrStyle =
+  const isSw = url.pathname.endsWith('/sw.js') || url.pathname === '/sw.js';
+  const isDocOrAsset =
     event.request.mode === 'navigate' ||
     url.pathname.endsWith('.html') ||
     url.pathname.endsWith('.css') ||
     url.pathname.endsWith('.js');
 
-  if (isStaticDocOrStyle) {
+  if (isSw) {
     event.respondWith(
-      fetch(event.request)
+      fetch(event.request, { cache: 'no-store' }).catch(() => caches.match('./sw.js'))
+    );
+    return;
+  }
+
+  if (isDocOrAsset) {
+    event.respondWith(
+      fetch(event.request, { cache: 'no-store' })
         .then((response) => {
           if (response && response.status === 200 && response.type === 'basic') {
             const clone = response.clone();
