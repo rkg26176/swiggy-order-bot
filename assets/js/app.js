@@ -2841,9 +2841,9 @@ const TL_CHOICES = {
 
 const TL_OFFERS = [
     { key: 'breakfast', action: 'breakfast', title: 'Breakfast Offer', amount: 50, icon: 'fa-sun', tone: 'bf',
-      desc: 'Bulk claim for tomorrow morning', from: [11, 0], until: [2, 0], note: 'Claim before 2:00 AM', opens: '11:00 AM', anim: 'spin' },
+      desc: 'Bulk claim for tomorrow morning', from: [11, 0], until: [2, 0], note: 'Claim before 2:00 AM', opens: '11:00 AM', anim: 'spin', alwaysOpen: true },
     { key: 'night', action: 'night', title: 'Night Offer', amount: 50, icon: 'fa-moon', tone: 'night',
-      desc: 'Bulk claim for tonight (9:00 PM)', from: [11, 0], until: [18, 30], note: 'Claim before 6:30 PM', opens: '11:00 AM', anim: 'rock' },
+      desc: 'Bulk claim for tonight (9:00 PM)', from: [11, 0], until: [18, 30], note: 'Claim before 6:30 PM', opens: '11:00 AM', anim: 'rock', alwaysOpen: true },
 ];
 
 const tl = { offer: null, picked: new Set(), filter: 'all', q: '', results: {}, running: false, timer: null, value: 1, pickOpen: false, claimed: new Set() };
@@ -2855,7 +2855,7 @@ function tlIstNow() {
 
 function tlTimeLeft(o) {
     if (o.closed) return { text: 'Closed · coming soon', live: false, open: false };
-    if (!o.until) return { text: o.note, live: true, open: true };
+    if (!o.until || o.alwaysOpen) return { text: `${o.note} · Active`, live: true, open: true };
     const n = tlIstNow();
     const now = n.h * 3600 + n.m * 60 + n.s;
     const from = o.from ? (o.from[0] * 60 + o.from[1]) * 60 : 0;
