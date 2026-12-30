@@ -3978,3 +3978,82 @@ body.bk-picking #view-search { padding-bottom: 96px; }
 .bk-wrap.home { padding: 0; }
 .bk-wrap.home .tl-offers { margin-bottom: 0; padding-bottom: 0; }
 .bk-dockcol { display: flex; flex-direction: column; gap: 8px; width: 100%; }
+
+/* ════════════════════════════════════════════════════════════════
+   GBX Swiggy Pro — Frosted Glassmorphism Theme (Append to style.css)
+   ════════════════════════════════════════════════════════════════ */
+
+:root {
+  --glass-bg: rgba(255, 255, 255, 0.66);
+  --glass-bg-strong: rgba(255, 255, 255, 0.80);
+  --glass-border: rgba(255, 255, 255, 0.88);
+  --glass-shadow: 0 8px 30px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(255, 255, 255, 0.9) inset;
+}
+
+[data-theme="dark"] {
+  --glass-bg: rgba(22, 18, 42, 0.64);
+  --glass-bg-strong: rgba(28, 23, 52, 0.80);
+  --glass-border: rgba(255, 255, 255, 0.12);
+  --glass-shadow: 0 10px 32px rgba(0, 0, 0, 0.35), 0 1px 0 rgba(255, 255, 255, 0.08) inset;
+}
+
+body {
+  background:
+    radial-gradient(circle at 12% 10%, rgba(56, 189, 248, 0.22), transparent 42%),
+    radial-gradient(circle at 88% 18%, rgba(167, 243, 208, 0.20), transparent 40%),
+    radial-gradient(circle at 50% 90%, rgba(125, 211, 252, 0.18), transparent 45%),
+    var(--bg-main) !important;
+  background-attachment: fixed !important;
+}
+
+.app-header,
+.nav-bar-6,
+.card,
+.account-card,
+.addr-card,
+.oc,
+.tl-offer,
+.store-link-card,
+.auth-gate-card,
+.sr-sheet,
+.bottom-sheet-card,
+.confirm-box {
+  background: var(--glass-bg) !important;
+  backdrop-filter: blur(18px) saturate(165%) !important;
+  -webkit-backdrop-filter: blur(18px) saturate(165%) !important;
+  border: 1px solid var(--glass-border) !important;
+  box-shadow: var(--glass-shadow) !important;
+}
+
+.app-header,
+.nav-bar-6 {
+  background: var(--glass-bg-strong) !important;
+}
+
+/* Right-side small "Active · Bulk claim enabled" badge on Breakfast / Night offer cards */
+.tl-offer-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: nowrap;
+}
+
+.tl-active-mini {
+  font-size: 9.5px;
+  font-weight: 700;
+  color: #059669;
+  background: rgba(16, 185, 129, 0.14);
+  border: 1px solid rgba(16, 185, 129, 0.28);
+  padding: 2px 6px;
+  border-radius: 999px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  line-height: 1.2;
+}
+
+[data-theme="dark"] .tl-active-mini {
+  color: #6ee7b7;
+  background: rgba(16, 185, 129, 0.18);
+  border-color: rgba(110, 231, 183, 0.30);
+}
