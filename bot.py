@@ -91,13 +91,13 @@ BREAKFAST_EVENT_UA = (
     "Chrome/159.0.8154.107 Mobile Safari/537.36"
 )
 
-NYE_PARTY_PASS_PAGE = "https://events.swiggy.com/new-year-party-pass?utm_source=app&utm_medium=share"
-NYE_PARTY_PASS_NOTIFY_URL = "https://events.swiggy.com/api/notify"
-NYE_PARTY_PASS_SLOT_VALUE = 1
-NYE_PARTY_PASS_EVENT_UA = (
-    "Mozilla/5.0 (Linux; Android 16; CPH2585 Build/TP1A.220905.001; wv) "
+NYE_PARTY_OFFER_PAGE = "https://events.swiggy.com/new-year-party-pass?utm_source=app&utm_medium=share"
+NYE_PARTY_NOTIFY_URL = "https://events.swiggy.com/api/notify"
+NYE_PARTY_SLOT_VALUE = 1
+NYE_PARTY_EVENT_UA = (
+    "Mozilla/5.0 (Linux; Android 15; V2356 Build/AP3A.240905.015.A2; wv) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 "
-    "Chrome/153.0.8010.36 Mobile Safari/537.36"
+    "Chrome/159.0.8154.107 Mobile Safari/537.36"
 )
 
 
@@ -1294,78 +1294,73 @@ def claim_breakfast_for_session(uid: str, mobile: str, slot: int = BREAKFAST_SLO
 
 
 # ─── NYE PARTY PASS CAMPAIGN & CLAIM ENGINE ───
-_nye_campaign_cache: Dict[str, Any] = {"campaign": "", "expires_at": 0.0}
+_nye_party_campaign_cache: Dict[str, Any] = {"campaign": "", "expires_at": 0.0}
 
 
-def resolve_nye_party_pass_campaign() -> str:
-    if _nye_campaign_cache["campaign"] and time.time() < float(_nye_campaign_cache["expires_at"]):
-        return str(_nye_campaign_cache["campaign"])
+def resolve_nye_party_campaign() -> str:
+    if _nye_party_campaign_cache["campaign"] and time.time() < float(_nye_party_campaign_cache["expires_at"]):
+        return str(_nye_party_campaign_cache["campaign"])
     req = urlrequest.Request(
-        NYE_PARTY_PASS_PAGE,
-        headers={"User-Agent": NYE_PARTY_PASS_EVENT_UA, "Accept": "text/html"},
+        NYE_PARTY_OFFER_PAGE,
+        headers={"User-Agent": NYE_PARTY_EVENT_UA, "Accept": "text/html"},
         method="GET",
     )
     with urlrequest.urlopen(req, timeout=15) as resp:
         html_text = resp.read().decode("utf-8", errors="ignore")
     m = re.search(r'<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)</script>', html_text, re.IGNORECASE)
-    if m:
+    if not m:
+        return "nye-party-pass"
+    try:
         nd = json.loads(m.group(1))
-        prefix = ""
-        boundaries: List[Dict[str, Any]] = []
-        server_time = ""
+    except Exception:
+        return "nye-party-pass"
+    prefix = ""
+    boundaries: List[Dict[str, Any]] = []
+    server_time = ""
 
-        def _walk(obj: Any) -> None:
-            nonlocal prefix, boundaries, server_time
-            if isinstance(obj, list):
-                for x in obj:
-                    _walk(x)
-            elif isinstance(obj, dict):
-                if obj.get("notifyCampaignIdPrefix") and not prefix:
-                    prefix = str(obj.get("notifyCampaignIdPrefix") or "")
-                    boundaries = obj.get("dayBoundaries") if isinstance(obj.get("dayBoundaries"), list) else []
-                if obj.get("serverCurrentTime") and not server_time:
-                    server_time = str(obj.get("serverCurrentTime") or "")
-                for v in obj.values():
-                    _walk(v)
+    def _walk(obj: Any) -> None:
+        nonlocal prefix, boundaries, server_time
+        if isinstance(obj, list):
+            for x in obj:
+                _walk(x)
+        elif isinstance(obj, dict):
+            if obj.get("notifyCampaignIdPrefix") and not prefix:
+                prefix = str(obj.get("notifyCampaignIdPrefix") or "")
+                boundaries = obj.get("dayBoundaries") if isinstance(obj.get("dayBoundaries"), list) else []
+            if "serverCurrentTime" in obj and not server_time:
+                server_time = str(obj.get("serverCurrentTime") or "")
+            for v in obj.values():
+                _walk(v)
 
-        _walk(nd)
-        if not server_time:
-            server_time = str(((nd.get("props") or {}).get("pageProps") or {}).get("serverCurrentTime") or "")
-        if prefix:
-            day = 0
-            if server_time and boundaries:
+    _walk(nd)
+    if prefix:
+        day = 1
+        if server_time and boundaries:
+            try:
                 now_dt = datetime.fromisoformat(str(server_time).replace("Z", "+00:00"))
                 for b in boundaries:
                     if not isinstance(b, dict):
                         continue
-                    try:
-                        s_dt = datetime.fromisoformat(str(b.get("startTime", "")).replace("Z", "+00:00"))
-                        e_dt = datetime.fromisoformat(str(b.get("endTime", "")).replace("Z", "+00:00"))
-                        if s_dt <= now_dt < e_dt:
-                            day = int(b.get("day") or 0)
-                            break
-                    except Exception:
-                        continue
-            campaign = f"{prefix}{day}" if day else prefix
-            _nye_campaign_cache["campaign"] = campaign
-            _nye_campaign_cache["expires_at"] = time.time() + 300
-            return campaign
-
-    campaign = "nye-party-pass"
-    _nye_campaign_cache["campaign"] = campaign
-    _nye_campaign_cache["expires_at"] = time.time() + 300
-    return campaign
+                    s_dt = datetime.fromisoformat(str(b.get("startTime", "")).replace("Z", "+00:00"))
+                    e_dt = datetime.fromisoformat(str(b.get("endTime", "")).replace("Z", "+00:00"))
+                    if s_dt <= now_dt < e_dt:
+                        day = int(b.get("day") or 1)
+                        break
+            except Exception:
+                day = 1
+        campaign = f"{prefix}{day}"
+        _nye_party_campaign_cache["campaign"] = campaign
+        _nye_party_campaign_cache["expires_at"] = time.time() + 300
+        return campaign
+    return "nye-party-pass"
 
 
-def claim_nye_party_pass_for_session(uid: str, mobile: str, slot: int = NYE_PARTY_PASS_SLOT_VALUE) -> Dict[str, Any]:
+def claim_nye_party_for_session(uid: str, mobile: str, slot: int = NYE_PARTY_SLOT_VALUE) -> Dict[str, Any]:
     clean_m = re.sub(r"\D", "", str(mobile or ""))[-10:]
     doc = fb_ref(f"sessions/{uid}/{clean_m}").get()
     if not isinstance(doc, dict) or not (doc.get("tid") or doc.get("token")):
         return {"mobile": clean_m, "success": False, "error": "Session missing or tid not found"}
-    try:
-        campaign = resolve_nye_party_pass_campaign()
-    except Exception as e:
-        campaign = "nye-party-pass"
+    campaign = resolve_nye_party_campaign()
 
     dev = build_device_profile(clean_m)
     device_id = str(doc.get("deviceId") or doc.get("device_id") or dev["device_id"])
@@ -1374,10 +1369,10 @@ def claim_nye_party_pass_for_session(uid: str, mobile: str, slot: int = NYE_PART
         "Accept": "*/*",
         "Content-Type": "application/json",
         "Origin": "https://events.swiggy.com",
-        "Referer": NYE_PARTY_PASS_PAGE,
+        "Referer": NYE_PARTY_OFFER_PAGE,
         "token": str(doc.get("token") or doc.get("tid") or ""),
         "tid": str(doc.get("tid") or ""),
-        "User-Agent": NYE_PARTY_PASS_EVENT_UA,
+        "User-Agent": NYE_PARTY_EVENT_UA,
         "x-requested-with": "in.swiggy.android",
     }
     if doc.get("sid"):
@@ -1388,24 +1383,24 @@ def claim_nye_party_pass_for_session(uid: str, mobile: str, slot: int = NYE_PART
 
     pool = get_proxy_pool()
     with ProxyPinScope(pool, clean_m) as pinned:
-        check_url = f"{NYE_PARTY_PASS_NOTIFY_URL}?campaign={urllib.parse.quote(campaign)}"
+        check_url = f"{NYE_PARTY_NOTIFY_URL}?campaign={urllib.parse.quote(campaign)}"
         try:
             req_chk = urlrequest.Request(check_url, headers=headers, method="GET")
             with _urlopen_with_proxy(req_chk, timeout=12, proxy_url=pinned) as r_chk:
                 chk_json = json.loads(r_chk.read().decode("utf-8", errors="ignore") or "{}")
-            if chk_json.get("shouldNotify") is True and chk_json.get("value"):
+            if chk_json.get("shouldNotify") is True and chk_json.get("value") == int(slot):
                 save_child(
                     f"offer_claims/{uid}",
-                    f"{clean_m}_nye_party_pass",
-                    {"mobile": clean_m, "offer": "nye_party_pass", "status": "already", "slot": int(slot), "campaign": campaign, "created_at": now_ist_str()},
+                    f"{clean_m}_nye_party",
+                    {"mobile": clean_m, "offer": "nye_party", "status": "already", "slot": int(slot), "campaign": campaign, "created_at": now_ist_str()},
                 )
                 return {"mobile": clean_m, "success": True, "status": "already", "message": "Already claimed"}
         except Exception:
             pass
 
-        payload = json.dumps({"campaign": campaign, "value": int(slot) or NYE_PARTY_PASS_SLOT_VALUE, "note": ""}).encode("utf-8")
+        payload = json.dumps({"campaign": campaign, "value": int(slot) or NYE_PARTY_SLOT_VALUE, "note": ""}).encode("utf-8")
         try:
-            req_vote = urlrequest.Request(NYE_PARTY_PASS_NOTIFY_URL, data=payload, headers=headers, method="POST")
+            req_vote = urlrequest.Request(NYE_PARTY_NOTIFY_URL, data=payload, headers=headers, method="POST")
             with _urlopen_with_proxy(req_vote, timeout=15, proxy_url=pinned) as r_vote:
                 vote_raw = r_vote.read().decode("utf-8", errors="ignore")
                 vote_json = json.loads(vote_raw) if vote_raw else {}
@@ -1427,8 +1422,8 @@ def claim_nye_party_pass_for_session(uid: str, mobile: str, slot: int = NYE_PART
         return {"mobile": clean_m, "success": False, "error": f"rejected: {msg}"}
     save_child(
         f"offer_claims/{uid}",
-        f"{clean_m}_nye_party_pass",
-        {"mobile": clean_m, "offer": "nye_party_pass", "status": "claimed", "slot": int(slot), "campaign": campaign, "created_at": now_ist_str()},
+        f"{clean_m}_nye_party",
+        {"mobile": clean_m, "offer": "nye_party", "status": "claimed", "slot": int(slot), "campaign": campaign, "created_at": now_ist_str()},
     )
     return {"mobile": clean_m, "success": True, "status": "claimed", "message": "Claimed NYE Party Pass"}
 
@@ -3370,7 +3365,7 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
             self._send_json(200, {"success": True})
             return
 
-        if p in ("/api/tools/night_claim", "/api/tools/breakfast_claim", "/api/tools/nye_claim", "/api/tools/batch"):
+        if p in ("/api/tools/night_claim", "/api/tools/breakfast_claim", "/api/tools/nye_party_claim", "/api/tools/batch"):
             action_name = str(body.get("action") or "").lower()
             if p == "/api/tools/breakfast_claim" or (p == "/api/tools/batch" and action_name == "breakfast"):
                 worker_fn = claim_breakfast_for_session
@@ -3378,9 +3373,9 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
             elif p == "/api/tools/night_claim" or (p == "/api/tools/batch" and action_name == "night"):
                 worker_fn = claim_late_night_for_session
                 default_slot = 1
-            elif p == "/api/tools/nye_claim" or (p == "/api/tools/batch" and action_name in ("nye", "nye_party_pass")):
-                worker_fn = claim_nye_party_pass_for_session
-                default_slot = NYE_PARTY_PASS_SLOT_VALUE
+            elif p == "/api/tools/nye_party_claim" or (p == "/api/tools/batch" and action_name in ("nye_party", "nye_party_pass")):
+                worker_fn = claim_nye_party_for_session
+                default_slot = NYE_PARTY_SLOT_VALUE
             else:
                 self._send_json(503, {"success": False, "disabled": True, "error": "Tool is currently OFF."})
                 return
