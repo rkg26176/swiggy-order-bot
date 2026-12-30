@@ -2773,44 +2773,99 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
         if p.startswith("/api/orders/"):
             mob = re.sub(r"\D", "", p.rsplit("/", 1)[-1])[-10:]
             node = fb_ref(f"orders/{uid}").get()
-            orders = [
-                v for v in node.values()
-                if isinstance(v, dict) and (not mob or re.sub(r"\D", "", str(v.get("mobile") or ""))[-10:] == mob)
-            ] if isinstance(node, dict) else []
+            orders = []
+            if isinstance(node, dict):
+                for v in node.values():
+                    if not isinstance(v, dict):
+                        continue
+                    v_mob = re.sub(r"\D", "", str(v.get("mobile") or ""))[-10:]
+                    if not mob or v_mob == mob:
+                        orders.append({
+                            **v,
+                            "restaurant_name": v.get("restaurant_name") or v.get("restaurant") or "Swiggy Order",
+                            "restaurant": v.get("restaurant") or v.get("restaurant_name") or "Swiggy Order",
+                            "order_total": float(v.get("order_total") or v.get("total") or v.get("amount") or 0),
+                            "amount": float(v.get("amount") or v.get("order_total") or v.get("total") or 0),
+                            "order_status": v.get("order_status") or v.get("status_label") or "Placed",
+                            "status_label": v.get("status_label") or v.get("order_status") or "Placed",
+                            "order_time": v.get("order_time") or v.get("created_at") or "",
+                        })
+            is_expired = False
             if mob:
                 sess = fb_ref(f"sessions/{uid}/{mob}").get()
                 if isinstance(sess, dict) and (sess.get("tid") or sess.get("token")):
-                    ok, _, live_data = _swiggy_http_json(
+                    hdrs = build_swiggy_headers(mob, sess)
+                    live_orders = None
+                    for ord_url in (
                         f"{SWIGGY_BASES['dash']}/api/v1/order/all?limit=20",
-                        method="GET",
-                        headers=build_swiggy_headers(mob, sess),
-                        phone_seed=mob,
-                        timeout=12,
-                    )
-                    if ok:
-                        live_orders = (
-                            (live_data.get("data") or {}).get("orders")
-                            if isinstance(live_data.get("data"), dict)
-                            else live_data.get("orders")
+                        "https://www.swiggy.com/dapi/order/all",
+                    ):
+                        ok, code, live_data = _swiggy_http_json(
+                            ord_url,
+                            method="GET",
+                            headers=hdrs,
+                            phone_seed=mob,
+                            timeout=12,
                         )
-                        if isinstance(live_orders, list):
-                            seen_ids = {str(o.get("order_id") or "") for o in orders}
-                            for lo in live_orders:
-                                if not isinstance(lo, dict):
-                                    continue
-                                oid = str(lo.get("order_id") or lo.get("id") or "")
-                                if oid and oid not in seen_ids:
-                                    seen_ids.add(oid)
-                                    orders.append({
-                                        **lo,
-                                        "order_id": oid,
-                                        "mobile": mob,
-                                        "restaurant": lo.get("restaurant_name") or lo.get("restaurant") or "Swiggy Order",
-                                        "amount": float(lo.get("order_total") or lo.get("amount") or 0),
-                                        "status_label": lo.get("order_status") or lo.get("status_label") or "Delivered",
-                                    })
+                        if code in (401, 403) or (isinstance(live_data, dict) and live_data.get("statusCode") == 401):
+                            is_expired = True
+                            continue
+                        if ok and isinstance(live_data, dict):
+                            cand = (
+                                (live_data.get("data") or {}).get("orders")
+                                if isinstance(live_data.get("data"), dict)
+                                else live_data.get("orders")
+                            )
+                            if isinstance(cand, list):
+                                live_orders = cand
+                                is_expired = False
+                                break
+                    if isinstance(live_orders, list):
+                        seen_ids = {str(o.get("order_id") or "") for o in orders}
+                        for lo in live_orders:
+                            if not isinstance(lo, dict):
+                                continue
+                            oid = str(lo.get("order_id") or lo.get("id") or "")
+                            if not oid or oid in seen_ids:
+                                continue
+                            seen_ids.add(oid)
+                            r_name = lo.get("restaurant_name") or lo.get("store_name") or lo.get("restaurant") or "Swiggy Order"
+                            o_total = float(lo.get("order_total") or lo.get("total") or lo.get("amount") or 0)
+                            o_stat = lo.get("order_status") or lo.get("status_label") or lo.get("delivery_status") or "Delivered"
+                            o_time = str(lo.get("order_time") or lo.get("created_at") or "")
+                            o_items = lo.get("order_items") or lo.get("items") or []
+                            norm_items = []
+                            if isinstance(o_items, list):
+                                for it in o_items:
+                                    if isinstance(it, dict):
+                                        norm_items.append({
+                                            "name": it.get("name") or it.get("item_name") or "Item",
+                                            "quantity": int(it.get("quantity") or 1),
+                                            "price": float(it.get("total") or it.get("price") or 0),
+                                            "veg": it.get("is_veg") if "is_veg" in it else it.get("veg"),
+                                        })
+                            c_ts = float(lo.get("created_ts") or 0)
+                            if not c_ts and o_time:
+                                try:
+                                    c_ts = datetime.fromisoformat(o_time.replace("Z", "+00:00").replace(" ", "T")).timestamp()
+                                except Exception:
+                                    c_ts = 0.0
+                            orders.append({
+                                **lo,
+                                "order_id": oid,
+                                "mobile": mob,
+                                "restaurant_name": r_name,
+                                "restaurant": r_name,
+                                "order_total": o_total,
+                                "amount": o_total,
+                                "order_status": o_stat,
+                                "status_label": o_stat,
+                                "order_time": o_time,
+                                "items": norm_items if norm_items else (o_items if isinstance(o_items, list) else []),
+                                "created_ts": c_ts,
+                            })
             orders.sort(key=lambda x: float(x.get("created_ts") or 0), reverse=True)
-            self._send_json(200, {"success": True, "orders": orders})
+            self._send_json(200, {"success": True, "is_expired": is_expired, "orders": orders})
             return
 
         if p == "/api/offers/claimed":
