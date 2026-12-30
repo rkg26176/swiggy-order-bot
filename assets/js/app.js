@@ -2840,12 +2840,10 @@ const TL_CHOICES = {
 };
 
 const TL_OFFERS = [
-    { key: 'xmas', action: 'xmas', title: 'Claim Xmas coupon', amount: 150, amtText: '150 off', amtSub: 'coupon', icon: 'fa-tree', tone: 'xmas',
-      desc: 'Currently OFF', note: 'Disabled for now', opens: '', anim: 'pulse', closed: true },
-    { key: 'night', action: 'night', title: 'Night Offer', amount: 50, icon: 'fa-moon', tone: 'night',
-      desc: 'Bulk claim for tonight (9:00 PM)', from: [0, 0], until: [23, 59], note: 'Active · Bulk claim enabled', opens: '12:00 AM', anim: 'rock' },
     { key: 'breakfast', action: 'breakfast', title: 'Breakfast Offer', amount: 50, icon: 'fa-sun', tone: 'bf',
-      desc: 'Currently OFF', note: 'Disabled for now', opens: '', anim: 'spin', closed: true },
+      desc: 'Bulk claim for tomorrow morning', from: [11, 0], until: [2, 0], note: 'Claim before 2:00 AM', opens: '11:00 AM', anim: 'spin' },
+    { key: 'night', action: 'night', title: 'Night Offer', amount: 50, icon: 'fa-moon', tone: 'night',
+      desc: 'Bulk claim for tonight (9:00 PM)', from: [11, 0], until: [18, 30], note: 'Claim before 6:30 PM', opens: '11:00 AM', anim: 'rock' },
 ];
 
 const tl = { offer: null, picked: new Set(), filter: 'all', q: '', results: {}, running: false, timer: null, value: 1, pickOpen: false, claimed: new Set() };
@@ -2855,25 +2853,21 @@ function tlIstNow() {
     return { h: d.getHours(), m: d.getMinutes(), s: d.getSeconds() };
 }
 
-// "Ends in 2h 10m" until the deadline, then "Ended for today"
-// claim window of the day (India time): before it "Opens at ... · in ...", inside "Claim before ... · Ends in ...",
-// after it "Ended for today · opens ..."
 function tlTimeLeft(o) {
-    if (o.closed) return { text: 'Closed · coming soon', live: false, open: false };   // closed: true on TL_OFFERS = shut for now
+    if (o.closed) return { text: 'Closed · coming soon', live: false, open: false };
     if (!o.until) return { text: o.note, live: true, open: true };
     const n = tlIstNow();
     const now = n.h * 3600 + n.m * 60 + n.s;
     const from = o.from ? (o.from[0] * 60 + o.from[1]) * 60 : 0;
     const until = (o.until[0] * 60 + o.until[1]) * 60;
     const DAY = 86400;
-    const wraps = until <= from;   // e.g. breakfast 11:00 AM -> 2:00 AM (next day)
+    const wraps = until <= from;
     const dur = s => { const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60); return `${h ? h + 'h ' : ''}${m}m`; };
     const open = wraps ? (now >= from || now < until) : (now >= from && now < until);
     if (!open) {
-        // before the window opens: [until, from) when it wraps, before `from` otherwise
         const beforeOpen = wraps ? (now >= until && now < from) : now < from;
-        if (beforeOpen) return { text: `Opens at ${o.opens} · in ${dur(from - now)}`, live: false, open: false };
-        return { text: `Ended for today · opens ${o.opens}`, live: false, open: false };
+        if (beforeOpen) return { text: `Claiming opens at ${o.opens} · in ${dur(from - now)}`, live: false, open: false };
+        return { text: `Claiming closed · opens at ${o.opens}`, live: false, open: false };
     }
     const left = wraps && now >= from ? (DAY - now) + until : until - now;
     return { text: `${o.note} · Ends in ${dur(left)}`, live: true, open: true };
@@ -2884,10 +2878,13 @@ function renderToolsPage() {
     if (!box) return;
     box.innerHTML = TL_OFFERS.map((o, i) => {
         const t = tlTimeLeft(o);
-        return `<button type="button" class="tl-offer ${o.soon || o.closed ? 'soon' : ''}" style="animation-delay:${i * .06}s" onclick="tlOpenOffer('${o.key}')">
+        const miniBadge = t.open
+            ? '<span class="tl-active-mini">Active · Bulk claim enabled</span>'
+            : '<span class="tl-soon">Closed</span>';
+        return `<button type="button" class="tl-offer ${o.soon || o.closed || !t.open ? 'soon' : ''}" style="animation-delay:${i * .06}s" onclick="tlOpenOffer('${o.key}')">
             <span class="tl-offer-ico ${o.anim}"><i class="fa-solid ${o.icon}"></i></span>
             <div class="tl-offer-text">
-                <b>${odEsc(o.title)}${o.soon ? '<em class="tl-soon">Soon</em>' : o.closed ? '<em class="tl-soon">Closed</em>' : ''}</b>
+                <div class="tl-offer-head-row"><b>${odEsc(o.title)}</b>${miniBadge}</div>
                 <small>${odEsc(o.desc)}</small>
                 <span class="tl-pill ${t.live ? '' : 'off'}"><i class="fa-regular fa-clock"></i>${odEsc(t.text)}</span>
             </div>
@@ -2895,7 +2892,7 @@ function renderToolsPage() {
             <i class="fa-solid fa-chevron-right tl-offer-go"></i>
         </button>`;
     }).join('');
-    clearInterval(tl.timer);   // keep the countdowns ticking while the page is open
+    clearInterval(tl.timer);
     tl.timer = setInterval(() => { if (state.activeTab === 'tools') renderToolsPage(); else clearInterval(tl.timer); }, 30000);
 }
 
@@ -3056,7 +3053,11 @@ async function tlClaim() {
     const claimChunk = async (chunk) => {
         let d = null;
         try {
-            const toolEndpoint = tl.offer.action === 'night' ? '/api/tools/night_claim' : (diya ? '/api/tools/diya' : '/api/tools/batch');
+            const toolEndpoint = tl.offer.action === 'night'
+                ? '/api/tools/night_claim'
+                : tl.offer.action === 'breakfast'
+                ? '/api/tools/breakfast_claim'
+                : (diya ? '/api/tools/diya' : '/api/tools/batch');
             d = await (await fetch(toolEndpoint, { method: 'POST', headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ action: tl.offer.action, mobiles: chunk, slot: tl.value }) })).json();
         } catch (e) { /* offline */ }
