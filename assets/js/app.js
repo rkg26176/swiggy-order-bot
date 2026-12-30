@@ -2844,6 +2844,8 @@ const TL_OFFERS = [
       desc: 'Bulk claim for tomorrow morning', from: [11, 0], until: [2, 0], note: 'Claim before 2:00 AM', opens: '11:00 AM', anim: 'spin', alwaysOpen: true },
     { key: 'night', action: 'night', title: 'Night Offer', amount: 50, icon: 'fa-moon', tone: 'night',
       desc: 'Bulk claim for tonight (9:00 PM)', from: [11, 0], until: [18, 30], note: 'Claim before 6:30 PM', opens: '11:00 AM', anim: 'rock', alwaysOpen: true },
+    { key: 'nye', action: 'nye', title: 'NYE PARTY PASS', amount: 0, amtText: 'PASS', amtSub: 'anytime', icon: 'fa-champagne-glasses', tone: 'nye',
+      desc: 'Bulk claim anytime', note: 'Active · Bulk claim enabled', opens: 'Anytime', anim: 'pulse', alwaysOpen: true },
 ];
 
 const tl = { offer: null, picked: new Set(), filter: 'all', q: '', results: {}, running: false, timer: null, value: 1, pickOpen: false, claimed: new Set() };
@@ -3057,6 +3059,8 @@ async function tlClaim() {
                 ? '/api/tools/night_claim'
                 : tl.offer.action === 'breakfast'
                 ? '/api/tools/breakfast_claim'
+                : tl.offer.action === 'nye'
+                ? '/api/tools/nye_claim'
                 : (diya ? '/api/tools/diya' : '/api/tools/batch');
             d = await (await fetch(toolEndpoint, { method: 'POST', headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ action: tl.offer.action, mobiles: chunk, slot: tl.value }) })).json();
