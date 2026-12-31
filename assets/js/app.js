@@ -2836,7 +2836,6 @@ const TL_CHOICES_LIST = [
 // Xmas: one coupon (Swiggy's scan-red offer); the minimum order is the same ₹300 the card names
 const TL_CHOICES = {
     breakfast: TL_CHOICES_LIST, night: TL_CHOICES_LIST,
-    nye_party: [{ value: 1, title: '₹1000 Free Cash', min: 1999 }],
     xmas: [{ value: 1, title: '150 off Xmas coupon', min: 300 }],
 };
 
@@ -2845,8 +2844,8 @@ const TL_OFFERS = [
       desc: 'Bulk claim for tomorrow morning', from: [11, 0], until: [2, 0], note: 'Claim before 2:00 AM', opens: '11:00 AM', anim: 'spin', alwaysOpen: true },
     { key: 'night', action: 'night', title: 'Night Offer', amount: 50, icon: 'fa-moon', tone: 'night',
       desc: 'Bulk claim for tonight (9:00 PM)', from: [11, 0], until: [18, 30], note: 'Claim before 6:30 PM', opens: '11:00 AM', anim: 'rock', alwaysOpen: true },
-    { key: 'nye_party', action: 'nye_party', title: 'NYE PARTY PASS', amount: 1000, icon: 'fa-champagne-glasses', tone: 'nye',
-      desc: 'Anytime bulk claim · ₹1000 Free Cash', note: 'Active · Bulk claim enabled', opens: 'Anytime', anim: 'pulse', alwaysOpen: true },
+    { key: 'nye', action: 'nye', title: 'NYE PARTY PASS', amount: 0, amtText: 'PASS', amtSub: 'anytime', icon: 'fa-champagne-glasses', tone: 'nye',
+      desc: 'Bulk claim anytime', note: 'Active · Bulk claim enabled', opens: 'Anytime', anim: 'pulse', alwaysOpen: true },
 ];
 
 const tl = { offer: null, picked: new Set(), filter: 'all', q: '', results: {}, running: false, timer: null, value: 1, pickOpen: false, claimed: new Set() };
@@ -3060,8 +3059,8 @@ async function tlClaim() {
                 ? '/api/tools/night_claim'
                 : tl.offer.action === 'breakfast'
                 ? '/api/tools/breakfast_claim'
-                : tl.offer.action === 'nye_party'
-                ? '/api/tools/nye_party_claim'
+                : tl.offer.action === 'nye'
+                ? '/api/tools/nye_claim'
                 : (diya ? '/api/tools/diya' : '/api/tools/batch');
             d = await (await fetch(toolEndpoint, { method: 'POST', headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ action: tl.offer.action, mobiles: chunk, slot: tl.value }) })).json();
