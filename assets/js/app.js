@@ -17,6 +17,21 @@ let state = {
 
 const TAB_INDEX = { home: 0, address: 1, 'add-address': 1, search: 2, cart: 3, orders: 4, tools: 5, offers: 5 };
 
+const escHtml = s => String(s ?? '').replace(/[&<>"']/g, c => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;'
+}[c]));
+
+const escJsAttr = s => escHtml(
+    String(s ?? '')
+        .replace(/\\/g, '\\\\')
+        .replace(/'/g, "\\'")
+        .replace(/\r?\n/g, ' ')
+);
+
 /* ── INIT ──────────────────────────────────────────── */
 
 /* ── AUTH (access key / Telegram mini app) ─────────── */
@@ -109,7 +124,7 @@ function addrCacheDropAll() {
 function addrFetch(m, force = false) {
     const key = m + (force ? '|f' : '');
     if (addrInflight.has(key)) return addrInflight.get(key);
-    const p = fetch(`/api/addresses/${m}?force=${force ? 'true' : 'false'}`).then(r => r.json()).then(d => {
+    const p = fetch(`/api/addresses/${encodeURIComponent(m)}?force=${force ? 'true' : 'false'}`).then(r => r.json()).then(d => {
         if (d && d.success && !d.is_expired) addrCachePut(m, d);
         else if (d && d.is_expired) addrCacheDrop(m);
         return d;
@@ -506,7 +521,7 @@ function showToast(msg, isErrorOrIcon = false, duration = 1000, keepDuration = f
             toast.className = "toast";
             if (isError) toast.style.borderLeft = "4px solid #ef4444";
             else toast.style.borderLeft = "4px solid var(--swiggy-blue)";
-            toast.innerHTML = `<span>${msg}</span>`;
+            toast.innerHTML = `<span>${escHtml(msg)}</span>`;
             container.appendChild(toast);
             setTimeout(() => {
                 toast.style.opacity = "0";
@@ -611,6 +626,23 @@ async function loadSavedSessions() {
         const data = await res.json();
         if (data.success) {
             state.sessions = data.sessions || [];
+            if (state.activeMobile) {
+                const refreshed = state.sessions.find(s => String(s.mobile) === String(state.activeMobile));
+                if (refreshed) state.activeSession = refreshed;
+                else {
+                    state.activeMobile = null;
+                    state.activeSession = null;
+                }
+            }
+            const serverActive = data.active_mobile ? String(data.active_mobile) : '';
+            if (serverActive && !state.activeMobile) {
+                const match = state.sessions.find(s => String(s.mobile) === serverActive && !accIsExpired(s));
+                if (match) {
+                    state.activeMobile = match.mobile;
+                    state.activeSession = match;
+                    if (window.srAccountChanged) srAccountChanged(match.mobile);
+                }
+            }
             updateAccountHeaderUI();
             renderAccountsList();
         }
@@ -620,7 +652,7 @@ async function loadSavedSessions() {
 async function setActiveAccount(mobile, skipVerification = false) {
     const session = state.sessions.find(s => String(s.mobile) === String(mobile));
     if (session) {
-        if (session.is_expired || session.status === 'expired' || session.valid === false) {
+        if (accIsExpired(session)) {
             showToast(`Session expired for +91 ${mobile}`, true);
             _autoFallbackToNextValidSession(mobile);
             return;
@@ -628,6 +660,11 @@ async function setActiveAccount(mobile, skipVerification = false) {
 
         state.activeMobile = mobile;
         state.activeSession = session;
+        fetch('/api/sessions/select', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ mobile: String(mobile) })
+        }).catch(() => {});
         if (window.srAccountChanged) srAccountChanged(mobile);   // new account: fresh search, cart and addresses
         // a cart with items is about to be priced on this account: ask for its Swiggy One status now, so the
         // cart open does not wait for it (only on the tabs that lead to the cart)
@@ -654,7 +691,7 @@ async function setActiveAccount(mobile, skipVerification = false) {
 
 async function verifySessionSilently(mobile) {
     try {
-        const res = await fetch(`/api/profile/${mobile}`);
+        const res = await fetch(`/api/profile/${encodeURIComponent(mobile)}`);
         const data = await res.json();
         const session = state.sessions.find(s => String(s.mobile) === String(mobile));
         if (session) {
@@ -673,11 +710,9 @@ async function verifySessionSilently(mobile) {
 }
 
 function _autoFallbackToNextValidSession(currentExpiredMobile) {
-    const validSession = state.sessions.find(s => 
-        String(s.mobile) !== String(currentExpiredMobile) && 
-        !s.is_expired && 
-        s.status !== 'expired' && 
-        s.valid !== false
+    const validSession = state.sessions.find(s =>
+        String(s.mobile) !== String(currentExpiredMobile) &&
+        !accIsExpired(s)
     );
     if (validSession) {
         showToast(`Auto-switched to active account +91 ${validSession.mobile}`, false);
@@ -696,9 +731,16 @@ function updateAccountHeaderUI() {
 
     if (state.activeSession && state.activeMobile) {
         badge.classList.add('active');
-        badge.innerHTML = `<i class="fa-solid fa-user-check" style="color:var(--swiggy-blue); margin-right:4px;"></i>+91 ${state.activeMobile} <i class="fa-solid fa-chevron-down" style="font-size:9px; margin-left:5px; opacity:.6;"></i>`;
+        badge.innerHTML = `<i class="fa-solid fa-user-check" style="color:var(--swiggy-blue); margin-right:4px;"></i>+91 ${escHtml(state.activeMobile)} <i class="fa-solid fa-chevron-down" style="font-size:9px; margin-left:5px; opacity:.6;"></i>`;
     } else if (state.sessions.length > 0) {
-        setActiveAccount(state.sessions[0].mobile);
+        const firstValid = state.sessions.find(s => !accIsExpired(s));
+        if (firstValid && !state._autoSelecting) {
+            state._autoSelecting = true;
+            try { setActiveAccount(firstValid.mobile); } finally { state._autoSelecting = false; }
+        } else {
+            badge.classList.remove('active');
+            badge.innerHTML = `<i class="fa-solid fa-user-slash" style="color:var(--accent-red); margin-right:4px;"></i>Session Expired`;
+        }
     } else {
         badge.classList.remove('active');
         badge.innerHTML = `<i class="fa-solid fa-user-slash" style="color:var(--text-muted); margin-right:4px;"></i>No Account`;
@@ -721,12 +763,12 @@ function clearAccountSearch() {
 
 // Saved Accounts tabs: all (default) / fresh / used
 let accTab = 'all';
-const accIsExpired = s => !!(s.is_expired || s.status === 'expired' || s.valid === false);
-const accIsOrdered = s => !!(s.is_done || s.is_ordered || s.status === 'ordered' || s.status === 'done' || (s.orders_count > 0));
+const accIsExpired = s => !!(s && (s.is_expired || s.status === 'expired' || s.valid === false));
+const accIsOrdered = s => !!(s && (s.is_done || s.is_ordered || s.status === 'ordered' || s.status === 'done' || Number(s.order_count || s.orders_count || s.total_orders || 0) > 0));
 
 function setAccountTab(tab) {
     accTab = tab;
-    document.querySelectorAll('.acc-tab').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
+    document.querySelectorAll('#accTabsRow .acc-tab[data-tab]').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
     const input = document.getElementById('accountSearchInput');
     filterAccounts(input ? input.value : '');
 }
@@ -783,13 +825,13 @@ function _renderAccountCards(elId, sessions) {
 
     // selecting an account never moves it; the server order (newest login first) is kept
     const sorted = [...sessions].sort((a, b) => {
-        const aExp = a.is_expired || a.status === 'expired' || a.valid === false;
-        const bExp = b.is_expired || b.status === 'expired' || b.valid === false;
+        const aExp = accIsExpired(a);
+        const bExp = accIsExpired(b);
         if (aExp && !bExp) return 1;
         if (!aExp && bExp) return -1;
 
-        const aOrd = a.is_done || a.is_ordered || a.status === 'ordered' || a.status === 'done' || (a.orders_count > 0);
-        const bOrd = b.is_done || b.is_ordered || b.status === 'ordered' || b.status === 'done' || (b.orders_count > 0);
+        const aOrd = accIsOrdered(a);
+        const bOrd = accIsOrdered(b);
         if (aOrd && !bOrd) return 1;
         if (!aOrd && bOrd) return -1;
 
@@ -797,9 +839,12 @@ function _renderAccountCards(elId, sessions) {
     });
 
     listEl.innerHTML = sorted.map(s => {
-        const isActive = String(s.mobile) === String(state.activeMobile);
-        const isExpired = s.is_expired || s.status === 'expired' || s.valid === false;
-        const isOrdered = s.is_done || s.is_ordered || s.status === 'ordered' || s.status === 'done' || (s.orders_count > 0);
+        const mobStr = String(s.mobile || '');
+        const safeMobHtml = escHtml(mobStr);
+        const safeMobJs = escJsAttr(mobStr);
+        const isActive = mobStr === String(state.activeMobile);
+        const isExpired = accIsExpired(s);
+        const isOrdered = accIsOrdered(s);
 
         let statusClass = isActive ? 'active' : '';
         if (isExpired) statusClass += ' expired';
@@ -814,34 +859,36 @@ function _renderAccountCards(elId, sessions) {
             avatarHtml = `<div class="acc-avatar active" title="Active account"><i class="fa-solid fa-user"></i></div>`;
         }
 
-        const titleText = isExpired ? `+91 ${s.mobile}` : (s.name ? s.name : `+91 ${s.mobile}`);
-        const subText = isExpired ? '<span style="color:var(--accent-red);">Login expired</span>' : (s.name ? `+91 ${s.mobile}` : `${s.device_model || 'Swiggy Session'}`);
+        const titleText = isExpired ? `+91 ${mobStr}` : (s.name ? s.name : `+91 ${mobStr}`);
+        const subText = isExpired
+            ? '<span style="color:var(--accent-red);">Login expired</span>'
+            : (s.name ? `+91 ${safeMobHtml}` : escHtml(s.device_model || 'Swiggy Session'));
 
         return `
-        <div class="account-card ${statusClass}" onclick="handleAccountCardClick('${s.mobile}', ${isExpired})">
+        <div class="account-card ${statusClass}" onclick="handleAccountCardClick('${safeMobJs}', ${isExpired})">
             <div class="acc-main">
                 <div class="acc-av-wrap">
                     ${avatarHtml}
                     <span class="acc-tick ${isActive ? 'on' : ''}" title="${isActive ? 'Selected' : 'Select'}"><i class="fa-solid fa-check"></i></span>
                 </div>
                 <div class="acc-text">
-                    <div class="acc-title-text">${titleText}</div>
+                    <div class="acc-title-text">${escHtml(titleText)}</div>
                     <div class="acc-sub-text">${subText}</div>
                 </div>
             </div>
             <div class="acc-actions">
                 <div class="acc-fc-col">
                     ${isExpired ? '<span class="acc-badge exp">EXPIRED</span>' : isOrdered ? '<span class="acc-badge used">USED</span>' : '<span class="acc-badge fresh">FRESH</span>'}
-                    <button type="button" class="acc-status-toggle ${isOrdered ? 'to-fresh' : 'to-used'}" onclick="toggleAccountUsedStatus('${s.mobile}', ${isOrdered ? 'true' : 'false'}, event)" title="${isOrdered ? 'Mark Fresh' : 'Mark Used'}">
+                    <button type="button" class="acc-status-toggle ${isOrdered ? 'to-fresh' : 'to-used'}" onclick="toggleAccountUsedStatus('${safeMobJs}', ${isOrdered ? 'true' : 'false'}, event)" title="${isOrdered ? 'Mark Fresh' : 'Mark Used'}">
                         <i class="fa-solid ${isOrdered ? 'fa-recycle' : 'fa-bag-shopping'}"></i>${isOrdered ? 'Mark Fresh' : 'Mark Used'}
                     </button>
                 </div>
-                ${s.key_login ? `<button type="button" class="export-pill-btn icon-only" onclick="copyAccountLoginKey('${s.mobile}', event)" title="Copy Login Key" aria-label="Copy login key">
+                ${s.key_login ? `<button type="button" class="export-pill-btn icon-only" onclick="copyAccountLoginKey('${safeMobJs}', event)" title="Copy Login Key" aria-label="Copy login key">
                     <i class="fa-solid fa-key"></i>
-                </button>` : `<button type="button" class="export-pill-btn icon-only" onclick="exportAccountSession('${s.mobile}', event)" title="Export Session JSON" aria-label="Export">
+                </button>` : `<button type="button" class="export-pill-btn icon-only" onclick="exportAccountSession('${safeMobJs}', event)" title="Export Session JSON" aria-label="Export">
                     <i class="fa-solid fa-file-export"></i>
                 </button>`}
-                <button type="button" class="account-card-delete-btn" onclick="deleteAccountSession('${s.mobile}', event)" title="Delete Account">
+                <button type="button" class="account-card-delete-btn" onclick="deleteAccountSession('${safeMobJs}', event)" title="Delete Account">
                     <i class="fa-solid fa-trash-can"></i>
                 </button>
             </div>
@@ -898,11 +945,20 @@ async function toggleAccountUsedStatus(mobile, currentlyUsed, event) {
     const session = state.sessions.find(s => String(s.mobile) === String(mobile));
     if (!session) return;
     const toUsed = !currentlyUsed;
-    const prev = { is_done: session.is_done, is_ordered: session.is_ordered, status: session.status, order_count: session.order_count };
+    const prev = {
+        is_done: session.is_done,
+        is_ordered: session.is_ordered,
+        status: session.status,
+        order_count: session.order_count,
+        orders_count: session.orders_count,
+        total_orders: session.total_orders
+    };
     session.is_done = toUsed;
+    session.is_ordered = toUsed;
     session.order_count = toUsed ? 1 : 0;
+    session.orders_count = toUsed ? 1 : 0;
+    session.total_orders = toUsed ? 1 : 0;
     if (!toUsed) {
-        session.is_ordered = false;
         if (session.status === 'ordered' || session.status === 'done') session.status = '';
     }
     renderAccountsList();   // move it to the right tab right away
@@ -960,7 +1016,7 @@ function adDropLocal(mobile) {
     if (String(state.activeMobile) === String(mobile)) {
         state.activeMobile = null;
         state.activeSession = null;
-        const usable = state.sessions.find(s => !(s.is_expired || s.status === 'expired' || s.valid === false));
+        const usable = state.sessions.find(s => !accIsExpired(s));
         if (usable) setActiveAccount(usable.mobile, true);
     }
     updateAccountHeaderUI();
@@ -984,17 +1040,19 @@ function adClose() { const m = document.getElementById('accDelModal'); if (m) { 
 
 function adOpen(mobile) {
     const m = adBox();
+    const safeMobHtml = escHtml(mobile);
+    const safeMobJs = escJsAttr(mobile);
     m.classList.remove('hidden');
     document.getElementById('accDelBox').innerHTML = `
         <div class="confirm-ico"><i class="fa-solid fa-trash-can"></i></div>
         <h3 class="confirm-title">Remove account</h3>
-        <p class="confirm-desc">+91 ${mobile}</p>
+        <p class="confirm-desc">+91 ${safeMobHtml}</p>
         <div class="ad-opts">
-            <button type="button" class="ad-opt" onclick="adRemove('${mobile}')">
+            <button type="button" class="ad-opt" onclick="adRemove('${safeMobJs}')">
                 <span class="ad-opt-ico"><i class="fa-solid fa-user-minus"></i></span>
                 <span class="ad-opt-text"><b>Remove</b><small>Take it off from database. The Swiggy account stays.</small></span>
             </button>
-            <button type="button" class="ad-opt danger" onclick="adDeleteAsk('${mobile}')">
+            <button type="button" class="ad-opt danger" onclick="adDeleteAsk('${safeMobJs}')">
                 <span class="ad-opt-ico"><i class="fa-solid fa-user-xmark"></i></span>
                 <span class="ad-opt-text"><b>Delete <em>(OTP needed)</em></b><small>Permanently delete the Swiggy account and remove it everywhere.</small></span>
             </button>
@@ -1008,18 +1066,21 @@ async function adRemove(mobile) {
 }
 
 function adDeleteAsk(mobile) {
+    const safeMobHtml = escHtml(mobile);
+    const safeMobJs = escJsAttr(mobile);
     document.getElementById('accDelBox').innerHTML = `
         <div class="confirm-ico danger"><i class="fa-solid fa-triangle-exclamation"></i></div>
         <h3 class="confirm-title">Delete Swiggy account?</h3>
-        <p class="confirm-desc">+91 ${mobile} will be deleted from Swiggy for good, with its orders, addresses and Swiggy One. This can't be undone. Swiggy will text an OTP to this number.</p>
+        <p class="confirm-desc">+91 ${safeMobHtml} will be deleted from Swiggy for good, with its orders, addresses and Swiggy One. This can't be undone. Swiggy will text an OTP to this number.</p>
         <div class="confirm-btns">
-            <button type="button" class="confirm-btn cancel" onclick="adOpen('${mobile}')">Back</button>
-            <button type="button" class="confirm-btn ok danger" id="adSendBtn" onclick="adSendOtp('${mobile}')">Send OTP</button>
+            <button type="button" class="confirm-btn cancel" onclick="adOpen('${safeMobJs}')">Back</button>
+            <button type="button" class="confirm-btn ok danger" id="adSendBtn" onclick="adSendOtp('${safeMobJs}')">Send OTP</button>
         </div>`;
 }
 
 async function adPost(path, body) {
-    const res = await fetch('/api/accounts/' + encodeURIComponent(path), {
+    const safePath = String(path || '').split('/').map(seg => encodeURIComponent(seg)).join('/');
+    const res = await fetch('/api/accounts/' + safePath, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {})
     });
     return res.json().catch(() => ({ success: false, network: true, error: 'Unexpected answer from the server' }));
@@ -1037,14 +1098,16 @@ async function adSendOtp(mobile) {
         showToast(d.error || 'Could not send the OTP', true, 3500);
         return;
     }
+    const safeMobHtml = escHtml(mobile);
+    const safeMobJs = escJsAttr(mobile);
     document.getElementById('accDelBox').innerHTML = `
         <div class="confirm-ico danger"><i class="fa-solid fa-comment-sms"></i></div>
         <h3 class="confirm-title">Enter the OTP</h3>
-        <p class="confirm-desc">Swiggy sent an OTP to +91 ${mobile}. Enter it to delete the account.</p>
+        <p class="confirm-desc">Swiggy sent an OTP to +91 ${safeMobHtml}. Enter it to delete the account.</p>
         <input id="adOtp" class="ad-otp" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="••••••" oninput="this.value=this.value.replace(/\\D/g,'')">
         <div class="confirm-btns">
             <button type="button" class="confirm-btn cancel" onclick="adClose()">Cancel</button>
-            <button type="button" class="confirm-btn ok danger" id="adDelBtn" onclick="adConfirm('${mobile}')">Delete account</button>
+            <button type="button" class="confirm-btn ok danger" id="adDelBtn" onclick="adConfirm('${safeMobJs}')">Delete account</button>
         </div>`;
     setTimeout(() => { const i = document.getElementById('adOtp'); if (i) i.focus(); }, 50);
 }
@@ -1080,8 +1143,9 @@ async function adConfirm(mobile) {
         return;
     }
     if (d.expired || d.unknown) {
+        const safeMobJs = escJsAttr(mobile);
         // no code is sent again after an unclear answer: the screen offers a new OTP instead
-        btn.outerHTML = `<button type="button" class="confirm-btn ok danger" id="adSendBtn" onclick="adSendOtp('${mobile}')">Send OTP again</button>`;
+        btn.outerHTML = `<button type="button" class="confirm-btn ok danger" id="adSendBtn" onclick="adSendOtp('${safeMobJs}')">Send OTP again</button>`;
         showToast(d.error || 'Send a new OTP', true, 4000);
         return;
     }
@@ -1205,13 +1269,15 @@ async function handleSaveJsonSession() {
     jsonText = jsonText.replace(/,\s*([\}\]])/g, "$1");
 
     try {
-        payload = JSON.parse(jsonText);
+        const parsed = JSON.parse(jsonText);
+        payload = Array.isArray(parsed) ? { json_data: parsed } : parsed;
     } catch (err) {
         try {
-            payload = JSON.parse(rawVal);
+            const parsed2 = JSON.parse(rawVal);
+            payload = Array.isArray(parsed2) ? { json_data: parsed2 } : parsed2;
         } catch (e2) {
-            showToast('Invalid Encrypted Key or JSON format', true);
-            return;
+            // Relaxed JSON (single quotes, unquoted keys, multiple blocks): let backend parse it
+            payload = { json_data: rawVal };
         }
     }
 
@@ -1223,7 +1289,7 @@ async function handleSaveJsonSession() {
             body: JSON.stringify(payload)
         });
         const data = await res.json();
-        if (data.success) {
+        if (data.success && data.mobile) {
             const mobile = data.mobile;
             showToast(`JSON Login successful for +91 ${mobile}!`);
             inputEl.value = '';
@@ -1457,12 +1523,13 @@ async function handleClaimBreakfast() {
     if (!state.activeMobile) return;
     showToast('Claiming breakfast deal...', 'fa-wand-magic-sparkles');
     try {
-        const res = await fetch('/api/deals/breakfast', {
+        const res = await fetch('/api/tools/breakfast_claim', {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ mobile: state.activeMobile })
+            body: JSON.stringify({ action: 'breakfast', mobiles: [state.activeMobile], slot: 4 })
         });
         const data = await res.json();
-        showToast(data.success ? 'Breakfast deal claimed!' : (data.error || 'Unavailable'), data.success ? 'fa-circle-check' : 'fa-circle-info');
+        const r = (data.results && data.results[0]) || data;
+        showToast(r.success ? (r.message || 'Breakfast deal claimed!') : (r.error || 'Unavailable'), r.success ? 'fa-circle-check' : 'fa-circle-info');
     } catch { showToast('Error claiming deal', 'fa-triangle-exclamation'); }
 }
 
@@ -1470,12 +1537,13 @@ async function handleClaimNight() {
     if (!state.activeMobile) return;
     showToast('Claiming night deal...', 'fa-fire');
     try {
-        const res = await fetch('/api/deals/night', {
+        const res = await fetch('/api/tools/night_claim', {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ mobile: state.activeMobile })
+            body: JSON.stringify({ action: 'night', mobiles: [state.activeMobile], slot: 1 })
         });
         const data = await res.json();
-        showToast(data.success ? 'Night deal claimed!' : (data.error || 'Unavailable'), data.success ? 'fa-circle-check' : 'fa-circle-info');
+        const r = (data.results && data.results[0]) || data;
+        showToast(r.success ? (r.message || 'Night deal claimed!') : (r.error || 'Unavailable'), r.success ? 'fa-circle-check' : 'fa-circle-info');
     } catch { showToast('Error claiming deal', 'fa-triangle-exclamation'); }
 }
 
@@ -1617,20 +1685,21 @@ function renderSingleAddressCard(a, isGlobal) {
     const displayTag = String(rawTag);
     const tagClass = displayTag.toLowerCase() === 'home' ? 'home' : 'work';
     const deleteTitle = isGlobal ? 'Delete from DB' : 'Delete from Account';
+    const safeIdJs = escJsAttr(a.id);
 
     return `
     <div class="addr-card">
         <div class="addr-card-content">
             <div class="addr-card-info">
-                <span class="addr-label ${tagClass}">${displayTag}</span>${isGlobal ? '' : '<span class="addr-acc-tag">Account address</span>'}
-                <div class="addr-name-row">${recName} ${recPhone ? `| <span style="font-weight:normal; color:var(--text-muted);">+91 ${recPhone}</span>` : ''}</div>
-                <div class="addr-details-row">${fullAddrText}</div>
+                <span class="addr-label ${tagClass}">${escHtml(displayTag)}</span>${isGlobal ? '' : '<span class="addr-acc-tag">Account address</span>'}
+                <div class="addr-name-row">${escHtml(recName)} ${recPhone ? `| <span style="font-weight:normal; color:var(--text-muted);">+91 ${escHtml(recPhone)}</span>` : ''}</div>
+                <div class="addr-details-row">${escHtml(fullAddrText)}</div>
             </div>
             <div class="addr-card-actions">
-                <button type="button" class="addr-edit-btn" onclick="handleEditAddress('${a.id}', ${isGlobal})" title="Edit address">
+                <button type="button" class="addr-edit-btn" onclick="handleEditAddress('${safeIdJs}', ${isGlobal})" title="Edit address">
                     <i class="fa-solid fa-pen"></i>
                 </button>
-                <button type="button" class="addr-delete-btn" onclick="handleDeleteAddress('${a.id}', ${isGlobal})" title="${deleteTitle}">
+                <button type="button" class="addr-delete-btn" onclick="handleDeleteAddress('${safeIdJs}', ${isGlobal})" title="${escHtml(deleteTitle)}">
                     <i class="fa-solid fa-trash-can"></i>
                 </button>
             </div>
@@ -1650,7 +1719,7 @@ function handleEditAddress(addressId, isGlobal) {
     const list = isGlobal ? (state.globalAddresses || []) : (state.accountAddresses || []);
     const a = list.find(x => String(x.id) === String(addressId));
     if (!a) { showToast('Address not found, refresh and try again', true); return; }
-    const v = s => String(s == null ? '' : s).replace(/"/g, '&quot;');
+    const v = s => escHtml(s == null ? '' : s);
     const name = a.receiver_name || a.name || '';
     const phone = a.receiver_mobile || a.phone || a.mobile || '';
     const house = a.house || a.building || '';
@@ -1781,7 +1850,7 @@ function loadLeaflet() {
         l.onload = l.onerror = () => resolve();   // a map without its css is still better than no map
         setTimeout(resolve, 5000);                // nor does a slow css hold the map back
         // before our style.css, the same order as in <head>, so our rules still win
-        const ours = document.querySelector('link[href^="style.css"]');
+        const ours = document.querySelector('link[href$="style.css"]');
         if (ours) ours.parentNode.insertBefore(l, ours); else document.head.appendChild(l);
     });
     const js = new Promise(resolve => {
@@ -1986,6 +2055,20 @@ async function reverseGeocodeCoords(lat, lng) {
         if (subEl) subEl.innerText = `Lat: ${lat.toFixed(4)}, Lng: ${lng.toFixed(4)}`;
     }
 }
+
+function handleMapSuggestionClick(el) {
+    if (!el) return;
+    const lat = el.dataset.lat;
+    const lng = el.dataset.lng;
+    const desc = el.dataset.desc || '';
+    const placeId = el.dataset.placeid || '';
+    if (lat && lng) {
+        selectMapSearchSuggestion(lat, lng, desc);
+    } else {
+        selectMapSearchByPlaceId(placeId, desc);
+    }
+}
+
 async function fetchMapSearchSuggestions(query) {
     const dropdown = document.getElementById('mapSearchResults');
     if (!dropdown) return;
@@ -2003,19 +2086,15 @@ async function fetchMapSearchSuggestions(query) {
             return;
         }
 
-        dropdown.innerHTML = items.map((item, idx) => {
-            const safeDesc = (item.description || item.main_text || '').replace(/'/g, "\\'").replace(/"/g, '&quot;');
-            const hasCoords = item.lat && item.lng;
-            const placeId = (item.place_id || '').replace(/'/g, "\\'");
-            const clickHandler = hasCoords
-                ? `selectMapSearchSuggestion(${item.lat}, ${item.lng}, '${safeDesc}')`
-                : `selectMapSearchByPlaceId('${placeId}', '${safeDesc}')`;
+        dropdown.innerHTML = items.map(item => {
+            const rawDesc = item.description || item.main_text || '';
+            const hasCoords = item.lat != null && item.lng != null && item.lat !== '' && item.lng !== '';
             return `
-            <div class="map-search-item" onclick="${clickHandler}">
+            <div class="map-search-item" data-lat="${hasCoords ? escHtml(item.lat) : ''}" data-lng="${hasCoords ? escHtml(item.lng) : ''}" data-placeid="${escHtml(item.place_id || '')}" data-desc="${escHtml(rawDesc)}" onclick="handleMapSuggestionClick(this)">
                 <i class="fa-solid fa-location-dot" style="color:var(--swiggy-blue); font-size:13px;"></i>
                 <div>
-                    <div style="font-weight:700; font-size:12.5px; color:var(--text-main);">${item.main_text || item.description}</div>
-                    <div style="font-size:11px; color:var(--text-muted);">${item.secondary_text || item.description}</div>
+                    <div style="font-weight:700; font-size:12.5px; color:var(--text-main);">${escHtml(item.main_text || item.description)}</div>
+                    <div style="font-size:11px; color:var(--text-muted);">${escHtml(item.secondary_text || item.description)}</div>
                 </div>
             </div>`;
         }).join('');
@@ -2295,17 +2374,20 @@ function rateStarSvg(filled) {
 }
 
 function ocCard(o) {
-    ocStore[o.order_id] = o;
+    const oid = String(o.order_id || '');
+    ocStore[oid] = o;
     const st = ocStage(o.status);
     const sub = [o.ago || odTime(o.time_short), o.show_account && o.account ? '+91 ' + o.account : ''].filter(Boolean).join(' · ');
     const names = ocItemNames(o);
     const pills = names.slice(0, 3).map(n => `<span class="oc-pill">${odVegMark(n.veg)}<span class="oc-pill-t">${odEsc(n.name)}</span></span>`).join('')
         + (names.length > 3 ? `<span class="oc-pill more">+${names.length - 3}</span>` : '');
     const label = String(o.status || st.title).replace(/_/g, ' ');
+    const safeOidJs = escJsAttr(oid);
+    const safeAccJs = escJsAttr(o.account || '');
     const rate = st.key !== 'delivered' ? ''
         : o.rated ? `<span class="oc-rated">${rateStarSvg(true)} 5 star rated</span>`
-        : `<button type="button" class="oc-rate" onclick="event.stopPropagation();giveRating('${odEsc(o.order_id)}', '${odEsc(o.account)}', this)">${rateStarSvg(false)} Rate order</button>`;
-    return `<div class="oc oc-click ${st.tone}" data-oc-id="${odEsc(o.order_id)}" onclick="openOrderDetail('${odEsc(o.order_id)}')">
+        : `<button type="button" class="oc-rate" onclick="event.stopPropagation();giveRating('${safeOidJs}', '${safeAccJs}', this)">${rateStarSvg(false)} Rate order</button>`;
+    return `<div class="oc oc-click ${st.tone}" data-oc-id="${odEsc(oid)}" onclick="openOrderDetail('${safeOidJs}')">
         <div class="oc-head">
             <span class="oc-ico ${st.tone}"><i class="fa-solid ${st.icon}"></i></span>
             <div class="oc-headtext">
@@ -2318,7 +2400,7 @@ function ocCard(o) {
         ${pills ? `<div class="oc-rail">${pills}</div>` : ''}
         ${Number(o.fee_refund) > 0 ? `<div class="oc-refund"><i class="fa-solid fa-rotate-left"></i> Order fee ₹${odEsc(+Number(o.fee_refund).toFixed(2))} refunded to wallet</div>` : ''}
         <div class="oc-bottom">
-            <span class="oc-id">#${odEsc(o.order_id)}</span>
+            <span class="oc-id">#${odEsc(oid)}</span>
             <span class="oc-right">${rate}${o.link && st.tone === 'live' ? '<span class="oc-live-chip"><i class="fa-solid fa-location-crosshairs"></i> Track</span>' : ''}<b class="oc-amt">₹${odEsc(o.amount)}</b><i class="fa-solid fa-arrow-up-right-from-square"></i></span>
         </div>
     </div>`;
@@ -2355,6 +2437,8 @@ function renderOrderDetail(o, loading) {
         : (st.key === 'delivered' && o.delivered_at ? 'Delivered on ' + odTime(o.delivered_at) : st.sub);
     const person = (name, phone) => [cap(name), phone].filter(Boolean).map(odEsc).join(' | ');
     const row = (k, v, cls = '') => `<div class="sp-row ${cls}"><span>${k}</span><b>${v}</b></div>`;
+    const safeOidJs = escJsAttr(o.order_id);
+    const safeAccJs = escJsAttr(o.account || state.activeMobile || '');
 
     // ── Order Information (same rows as the Order Placed page) ──
     const info = [];
@@ -2364,10 +2448,10 @@ function renderOrderDetail(o, loading) {
     if (Number(o.fee_refund) > 0) info.push(row('Order Fee', `<span class="oc-refund inline"><i class="fa-solid fa-rotate-left"></i> ₹${odEsc(+Number(o.fee_refund).toFixed(2))} refunded</span>`));
     if (st.key !== 'cancelled') {
         if (o.link) {
-            info.push(row('Tracking', `<span class="od-trk"><button type="button" class="sp-track" onclick="odOpenLink(ocStore['${odEsc(o.order_id)}'].link)"><i class="fa-solid fa-location-crosshairs"></i> ${live ? 'Track order' : 'Open link'}</button>
+            info.push(row('Tracking', `<span class="od-trk"><button type="button" class="sp-track" onclick="odOpenLink(ocStore['${safeOidJs}'].link)"><i class="fa-solid fa-location-crosshairs"></i> ${live ? 'Track order' : 'Open link'}</button>
                 <button type="button" class="odk-copy" onclick="copyOrderLink()" title="Copy link"><i class="fa-regular fa-copy"></i></button></span>`));
         } else if (live) {
-            info.push(row('Tracking', `<button type="button" class="sp-track ghost" id="odGetLinkBtn" onclick="odGetLink('${odEsc(o.order_id)}')"><i class="fa-solid fa-arrows-rotate"></i> Get link</button>`));
+            info.push(row('Tracking', `<button type="button" class="sp-track ghost" id="odGetLinkBtn" onclick="odGetLink('${safeOidJs}')"><i class="fa-solid fa-arrows-rotate"></i> Get link</button>`));
         }
         if (o.de_name || o.de_phone) info.push(row(st.key === 'delivered' ? 'Delivered By' : 'Delivery Partner', person(o.de_name || 'Partner', o.de_phone)));
         else if (live) info.push(row('Delivery Partner', '<span class="od-muted">Not assigned yet</span>'));
@@ -2402,7 +2486,7 @@ function renderOrderDetail(o, loading) {
         <div class="odp-wrap">
             <div class="odp-top">
                 <button type="button" class="od-refresh" onclick="closeOrderDetail()"><i class="fa-solid fa-arrow-left"></i> Back to Orders</button>
-                <button type="button" class="od-refresh" onclick="openOrderDetail('${odEsc(o.order_id)}', true)"><i class="fa-solid fa-arrows-rotate ${loading ? 'fa-spin' : ''}"></i> ${loading ? 'Loading' : 'Refresh'}</button>
+                <button type="button" class="od-refresh" onclick="openOrderDetail('${safeOidJs}', true)"><i class="fa-solid fa-arrows-rotate ${loading ? 'fa-spin' : ''}"></i> ${loading ? 'Loading' : 'Refresh'}</button>
             </div>
             <div class="odp-hero">
                 <div class="odp-ring ${st.tone}"><i class="fa-solid ${st.key === 'delivered' ? 'fa-check' : st.key === 'cancelled' ? 'fa-xmark' : st.icon}"></i><span class="odp-pulse"></span></div>
@@ -2412,14 +2496,14 @@ function renderOrderDetail(o, loading) {
             </div>
             ${o.load_failed && !loading ? `<div class="od-fail"><i class="fa-solid fa-triangle-exclamation"></i>
                 <span>Could not load the full bill and items from Swiggy.</span>
-                <button type="button" onclick="openOrderDetail('${odEsc(o.order_id)}', true)">Retry</button></div>` : ''}
+                <button type="button" onclick="openOrderDetail('${safeOidJs}', true)">Retry</button></div>` : ''}
             <div class="card sp-card odp-in"><div class="sp-card-title"><i class="fa-solid fa-file-invoice"></i> Order Information</div><div class="od-info">${info.join('')}</div></div>
             ${st.key === 'delivered' ? `<div class="card sp-card odp-in od-rate-card"><div class="sp-card-title">${rateStarSvg(!!o.rated)} Rate your order</div>
                 ${o.rated ? '<div class="od-rated-note"><i class="fa-solid fa-circle-check"></i> 5 star rated</div>'
                     : `<div class="od-rate-sub">5 stars for ${odEsc(o.restaurant || 'the restaurant')}${o.de_name ? ' and ' + odEsc(cap(o.de_name)) : ' and the delivery partner'}</div>
-                <button type="button" class="sp-btn primary sp-full od-rate-btn" onclick="giveRating('${odEsc(o.order_id)}', '${odEsc(o.account)}', this)">${rateStarSvg(false)} Rate order</button>`}
+                <button type="button" class="sp-btn primary sp-full od-rate-btn" onclick="giveRating('${safeOidJs}', '${safeAccJs}', this)">${rateStarSvg(false)} Rate order</button>`}
             </div>` : ''}
-            ${addrHtml ? `<div class="card sp-card odp-in"><div class="sp-card-title sp-card-title-row"><span><i class="fa-solid fa-location-dot"></i> Delivery Address</span>${live ? `<button type="button" class="od-change-addr" onclick="openChangeAddrSheet('${odEsc(o.order_id)}','${odEsc(o.account || state.activeMobile)}')"><i class="fa-solid fa-pen-to-square"></i><span>Change</span></button>` : ''}</div>${addrHtml}</div>` : ''}
+            ${addrHtml ? `<div class="card sp-card odp-in"><div class="sp-card-title sp-card-title-row"><span><i class="fa-solid fa-location-dot"></i> Delivery Address</span>${live ? `<button type="button" class="od-change-addr" onclick="openChangeAddrSheet('${safeOidJs}','${safeAccJs}')"><i class="fa-solid fa-pen-to-square"></i><span>Change</span></button>` : ''}</div>${addrHtml}</div>` : ''}
             ${o.cooking_request ? `<div class="card sp-card odp-in"><div class="sp-card-title"><i class="fa-solid fa-utensils"></i> Cooking Request</div><div class="od-cook" style="font-size:13.5px;color:var(--text-main);line-height:1.45;padding:2px 2px 4px">${odEsc(o.cooking_request)}</div></div>` : ''}
             <div class="card sp-card odp-in"><div class="sp-card-title"><i class="fa-solid fa-basket-shopping"></i> Ordered Items Summary</div>${itemsHtml}</div>
             <div class="card sp-card odp-in"><div class="sp-card-title"><i class="fa-solid fa-receipt"></i> Payment &amp; Bill Summary</div>${billHtml}</div>
@@ -2473,7 +2557,7 @@ function renderChangeAddrList(globalA, accountA) {
         const tag = isGlobal ? '<span class="co-pill g">Saved</span>'
             : elig ? '<span class="co-pill ok">Deliverable</span>'
             : hasElig ? '<span class="co-pill far">Far</span>' : '<span class="co-pill acc">Account</span>';
-        return `<button type="button" class="co-addr ${far ? 'far' : ''}" onclick="pickChangeAddr('${odEsc(a.id)}', ${isGlobal})">
+        return `<button type="button" class="co-addr ${far ? 'far' : ''}" onclick="pickChangeAddr('${escJsAttr(a.id)}', ${isGlobal})">
             <div class="co-addr-info"><div class="co-addr-name">${odEsc(formatTitleCase(name))}${phone ? ` · +91 ${odEsc(phone)}` : ''} ${tag}</div>
             <div class="co-addr-text">${odEsc(text)}</div></div><i class="fa-solid fa-chevron-right"></i></button>`;
     };
@@ -2695,13 +2779,14 @@ async function loadHourOrders(manual) {
         return;
     }
     box.innerHTML = orders.map(o => {
-        const mins = Math.max(0, Math.round((Date.now() - new Date(o.created_at).getTime()) / 60000));
+        const createdMs = o.created_ts ? Number(o.created_ts) * 1000 : Date.parse(o.created_at);
+        const mins = Number.isFinite(createdMs) ? Math.max(0, Math.round((Date.now() - createdMs) / 60000)) : 0;
         return ocCard({
             restaurant: o.restaurant || 'Swiggy order', status: o.status_label || 'Order placed', amount: Number(o.amount || 0).toLocaleString('en-IN'),
             item_lines: o.items || [], order_id: o.order_id, eta: o.eta, bill_lines: o.bill_lines || [], address: o.address || {},
             account: o.mobile, show_account: true, account_name: o.account_name, payment: o.payment_method === 'cod' ? 'Cash on Delivery' : 'UPI',
             ago: mins < 1 ? 'just now' : mins + ' min ago', substatus: o.substatus, de_name: o.de_name, de_phone: o.de_phone, link: o.tracking_link,
-            time_raw: o.created_at || '', delivered_at: o.delivered_at, fee_refund: o.fee_refund, rated: o.rated,
+            time_raw: Number.isFinite(createdMs) ? createdMs : (o.created_at || ''), delivered_at: o.delivered_at, fee_refund: o.fee_refund, rated: o.rated,
         });
     }).join('');
     if (manual) showToast('Refreshed', 'fa-circle-check');
@@ -2732,13 +2817,13 @@ async function fetchOrdersForActiveAccount(manual) {
     listEl.innerHTML = ordersSkeleton(3);
     _odSpin('odRefresh', true);
     try {
-        const res = await fetch(`/api/orders/${mobile}?_=${Date.now()}`);
+        const res = await fetch(`/api/orders/${encodeURIComponent(mobile)}?_=${Date.now()}`);
         const data = await res.json();
         _odSpin('odRefresh', false);
         if (mobile !== state.activeMobile || ordersTab !== 'acc') return;   // switched while loading
         feeRefundNotice(data.orders);
         if (data.is_expired) {
-            listEl.innerHTML = odEmpty('Session Expired', `+91 ${mobile} needs to log in again.`, false);
+            listEl.innerHTML = odEmpty('Session Expired', `+91 ${escHtml(mobile)} needs to log in again.`, false);
             showToast(`Session expired for +91 ${mobile}`, true);
             const session = state.sessions.find(s => String(s.mobile) === String(mobile));
             if (session) {
@@ -2752,7 +2837,7 @@ async function fetchOrdersForActiveAccount(manual) {
         }
         if (data.success) {
             state.orders = data.orders || [];
-                    renderOrdersList();
+            renderOrdersList();
             if (manual === true) showToast('Refreshed', 'fa-circle-check');
         } else {
             listEl.innerHTML = odEmpty('Could not load orders', 'Something went wrong, try again.');
@@ -2783,11 +2868,11 @@ function renderOrdersList() {
         return;
     }
     listEl.innerHTML = filtered.map(o => ocCard({
-        restaurant: o.restaurant_name || o.store_name || 'Swiggy Food',
-        area: o.area, status: o.order_status || 'Delivered',
+        restaurant: o.restaurant_name || o.store_name || o.restaurant || 'Swiggy Food',
+        area: o.area, status: o.order_status || o.status_label || 'Delivered',
         amount: Number(o.order_total || o.total || o.amount || 0).toLocaleString('en-IN'),
         time_short: o.order_time || '', items: o.items_text, item_lines: Array.isArray(o.items) ? o.items : [], order_id: o.order_id, eta: o.eta,
-        account: state.activeMobile, bill_lines: o.bill_lines || [], address: o.address || {}, payment: o.payment || '', time_raw: o.order_time || '', delivered_at: o.delivered_at,
+        account: state.activeMobile, bill_lines: o.bill_lines || [], address: o.address || {}, payment: o.payment || o.payment_method || '', time_raw: o.order_time || '', delivered_at: o.delivered_at,
         de_name: o.de_name, de_phone: o.de_phone, link: o.tracking_link, fee_refund: o.fee_refund, rated: o.rated,
     })).join('');
 }
@@ -2807,8 +2892,8 @@ async function giveRating(orderId, mobile, btn) {
     }
     o.rated = true;
     showToast('Wohooo! Rating completed', 'fa-circle-check');
-    fireConfetti(document.getElementById('ratingConfetti'));
-    document.querySelectorAll(`.oc[data-oc-id="${orderId}"]`).forEach(el => { el.outerHTML = ocCard(o); });
+    if (typeof fireConfetti === 'function') fireConfetti(document.getElementById('ratingConfetti'));
+    document.querySelectorAll(`.oc[data-oc-id="${CSS.escape(String(orderId))}"]`).forEach(el => { el.outerHTML = ocCard(o); });
     if (odOpenId === orderId) renderOrderDetail(o, false);
 }
 
@@ -2835,7 +2920,9 @@ const TL_CHOICES_LIST = [
 ];
 // Xmas: one coupon (Swiggy's scan-red offer); the minimum order is the same ₹300 the card names
 const TL_CHOICES = {
-    breakfast: TL_CHOICES_LIST, night: TL_CHOICES_LIST,
+    breakfast: TL_CHOICES_LIST,
+    night: TL_CHOICES_LIST,
+    nye: [{ value: 1, title: 'NYE Party Pass', min: 0 }],
     xmas: [{ value: 1, title: '150 off Xmas coupon', min: 300 }],
 };
 
@@ -2883,7 +2970,7 @@ function renderToolsPage() {
         const miniBadge = t.open
             ? '<span class="tl-active-mini">Active · Bulk claim enabled</span>'
             : '<span class="tl-soon">Closed</span>';
-        return `<button type="button" class="tl-offer ${o.soon || o.closed || !t.open ? 'soon' : ''}" style="animation-delay:${i * .06}s" onclick="tlOpenOffer('${o.key}')">
+        return `<button type="button" class="tl-offer ${o.soon || o.closed || !t.open ? 'soon' : ''}" style="animation-delay:${i * .06}s" onclick="tlOpenOffer('${escJsAttr(o.key)}')">
             <span class="tl-offer-ico ${o.anim}"><i class="fa-solid ${o.icon}"></i></span>
             <div class="tl-offer-text">
                 <div class="tl-offer-head-row"><b>${odEsc(o.title)}</b>${miniBadge}</div>
@@ -2933,8 +3020,8 @@ function tlCloseSheet(e) {
     document.getElementById('tlSheet').classList.add('hidden');
 }
 
-const tlExpired = s => s.is_expired || s.status === 'expired' || s.valid === false;
-const tlOrdered = s => !!(s.is_done || s.order_count);
+const tlExpired = s => accIsExpired(s);
+const tlOrdered = s => accIsOrdered(s);
 
 function tlVisible() {
     const q = tl.q.toLowerCase();
@@ -2973,7 +3060,9 @@ function tlChoice() {
     return list.find(c => c.value === tl.value) || list[0] || TL_CHOICES_LIST[0];
 }
 
-const tlChoiceText = c => `<b>${odEsc(c.title)}</b><span>applies on orders above ₹${c.min}</span>`;
+const tlChoiceText = c => c.min > 0
+    ? `<b>${odEsc(c.title)}</b><span>applies on orders above ₹${c.min}</span>`
+    : `<b>${odEsc(c.title)}</b><span>claim anytime</span>`;
 
 function tlPickerHtml() {
     if (tl.offer.key === 'diya') return '';
@@ -3002,7 +3091,7 @@ function tlRenderList() {
         const mob = String(s.mobile || s.phone || ''), exp = tlExpired(s), r = tl.results[mob];
         const name = s.name || 'Swiggy User';
         const tag = exp ? '<span class="tl-tag bad">Expired</span>'
-            : tlClaimedToday(mob) ? `<span class="tl-tag claimed"><i class="fa-solid fa-circle-check"></i> ${tl.offer.key === 'xmas' ? 'Claimed' : 'Claimed today'}</span>`
+            : tlClaimedToday(mob) ? `<span class="tl-tag claimed"><i class="fa-solid fa-circle-check"></i> ${tl.offer.key === 'xmas' || tl.offer.key === 'nye' ? 'Claimed' : 'Claimed today'}</span>`
             : tlOrdered(s) ? '<span class="tl-tag">Ordered</span>' : '<span class="tl-tag new">New</span>';
         const res = !r ? '' : r.pending ? '<span class="tl-res wait"><i class="fa-solid fa-spinner fa-spin"></i></span>'
             : r.success && r.coupon ? `<span class="tl-res ok" title="${odEsc(r.message || r.coupon)}"><i class="fa-solid fa-circle-check"></i> ${odEsc(r.coupon)}</span>`
@@ -3010,7 +3099,7 @@ function tlRenderList() {
             : r.success ? '<span class="tl-res ok"><i class="fa-solid fa-circle-check"></i> Claimed</span>'
             : `<span class="tl-res bad" title="${odEsc(r.error || '')}"><i class="fa-solid fa-circle-xmark"></i> ${odEsc(String(r.error || 'Failed').slice(0, 28))}</span>`;
         return `<label class="tl-acc ${exp ? 'off' : ''} ${tl.picked.has(mob) ? 'on' : ''} ${tlClaimedToday(mob) ? 'claimed' : ''}">
-            <input type="checkbox" ${tl.picked.has(mob) ? 'checked' : ''} ${exp || tl.running ? 'disabled' : ''} onchange="tlPick('${odEsc(mob)}', this.checked)">
+            <input type="checkbox" ${tl.picked.has(mob) ? 'checked' : ''} ${exp || tl.running ? 'disabled' : ''} onchange="tlPick('${escJsAttr(mob)}', this.checked)">
             <span class="tl-box"><i class="fa-solid fa-check"></i></span>
             <span class="tl-av">${odEsc(name.trim().charAt(0).toUpperCase() || 'S')}</span>
             <span class="tl-acc-text"><b>${odEsc(name)}</b><small>+91 ${odEsc(mob)}</small></span>
@@ -3079,15 +3168,22 @@ async function tlClaim() {
     await Promise.all(Array.from({ length: diya ? 1 : Math.min(10, chunks.length) }, lane));
     tl.running = false;
     tl.picked = new Set();
-    const ok = Object.values(tl.results).filter(r => r.success).length;
+    const batchResults = mobiles.map(m => tl.results[m]).filter(Boolean);
+    const ok = batchResults.filter(r => r.success).length;
     if (tl.offer.key === 'diya') {
-        const cash = Object.values(tl.results).filter(r => r.success).reduce((a, r) => a + (+r.swiggy || 0), 0);
-        const reason = Object.values(tl.results).map(r => r.error).find(Boolean) || 'Claim failed, maybe a used account!';
+        const cash = batchResults.filter(r => r.success).reduce((a, r) => a + (+r.swiggy || 0), 0);
+        const reason = batchResults.map(r => r.error).find(Boolean) || 'Claim failed, maybe a used account!';
         showToast(ok ? `Claimed successfully ₹${cash} free cash` : reason, ok ? 'fa-circle-check' : true, 3000);
         tlRenderSheet();
         return;
     }
-    const when = tl.offer.key === 'xmas' ? 'claimed' : tl.offer.key === 'breakfast' ? 'claimed for tomorrow morning' : 'claimed for tonight';
+    const when = tl.offer.key === 'nye'
+        ? 'claimed (NYE Pass)'
+        : tl.offer.key === 'xmas'
+        ? 'claimed'
+        : tl.offer.key === 'breakfast'
+        ? 'claimed for tomorrow morning'
+        : 'claimed for tonight';
     showToast(`${ok} of ${mobiles.length} ${when}`, ok ? 'fa-circle-check' : true, 3000);
     tlRenderSheet();
 }
@@ -3111,8 +3207,8 @@ function renderToolsView() {
     // Calculate filter counts across all sessions
     const counts = {
         all: state.sessions.length,
-        new: state.sessions.filter(s => !s.total_orders || s.total_orders === 0).length,
-        ordered: state.sessions.filter(s => s.total_orders && s.total_orders > 0).length,
+        new: state.sessions.filter(s => !accIsOrdered(s)).length,
+        ordered: state.sessions.filter(s => accIsOrdered(s)).length,
         otp: state.sessions.filter(s => s.login_mode === 'otp' || !s.login_mode).length,
         json: state.sessions.filter(s => s.login_mode === 'json').length
     };
@@ -3134,15 +3230,15 @@ function renderToolsView() {
     let filtered = state.sessions.filter(s => {
         const mob = String(s.mobile || s.phone || '');
         const name = String(s.name || '').toLowerCase();
-        
+
         // Search check
         if (query && !mob.includes(query) && !name.includes(query)) {
             return false;
         }
 
         // Category filter check
-        if (filter === 'new') return !s.total_orders || s.total_orders === 0;
-        if (filter === 'ordered') return s.total_orders && s.total_orders > 0;
+        if (filter === 'new') return !accIsOrdered(s);
+        if (filter === 'ordered') return accIsOrdered(s);
         if (filter === 'otp') return s.login_mode === 'otp' || !s.login_mode;
         if (filter === 'json') return s.login_mode === 'json';
 
@@ -3174,9 +3270,11 @@ function renderToolsView() {
 
     listEl.innerHTML = filtered.map(s => {
         const mob = String(s.mobile || s.phone || '');
+        const safeMobHtml = escHtml(mob);
+        const safeMobJs = escJsAttr(mob);
         const name = s.name || 'User';
         const isSelected = toolsState.selectedMobiles.has(mob);
-        const isExpired = s.is_expired || s.status === 'expired';
+        const isExpired = accIsExpired(s);
         const statusTag = isExpired ? 'Expired' : (s.status || 'Active');
         const badgeColor = isExpired ? '#ef4444' : '#10b981';
 
@@ -3184,18 +3282,19 @@ function renderToolsView() {
         if (s.orders && Array.isArray(s.orders)) {
             swiggyCount = s.orders.filter(o => o._order_tag === '#swiggy').length;
         }
+        const totalCnt = Number(s.order_count || s.orders_count || s.total_orders || 0);
 
         const ordersSub = swiggyCount
             ? `<i class="fa-solid fa-cart-shopping"></i> ${swiggyCount} Swiggy`
-            : `${s.total_orders || 0} orders`;
+            : `${totalCnt} orders`;
 
         return `
-        <div class="tools-account-checkbox-item ${isSelected ? 'selected' : ''}" onclick="toggleToolsAccountRow('${mob}', event)">
+        <div class="tools-account-checkbox-item ${isSelected ? 'selected' : ''}" onclick="toggleToolsAccountRow('${safeMobJs}', event)">
             <div style="display:flex; align-items:center; gap:10px;">
-                <input type="checkbox" id="chk_tools_${mob}" ${isSelected ? 'checked' : ''} onclick="event.stopPropagation(); toggleToolsAccountSelection('${mob}', this.checked)">
+                <input type="checkbox" id="chk_tools_${safeMobHtml}" ${isSelected ? 'checked' : ''} onclick="event.stopPropagation(); toggleToolsAccountSelection('${safeMobJs}', this.checked)">
                 <div>
                     <div style="font-family:var(--font-heading); font-size:13px; font-weight:700; color:var(--text-main);">
-                        +91 ${mob} <span style="font-size:11px; font-weight:500; color:var(--text-muted); margin-left:4px;">(${name})</span>
+                        +91 ${safeMobHtml} <span style="font-size:11px; font-weight:500; color:var(--text-muted); margin-left:4px;">(${escHtml(name)})</span>
                     </div>
                     <div style="font-size:10.5px; color:var(--text-muted); margin-top:2px;">
                         ${ordersSub}
@@ -3203,7 +3302,7 @@ function renderToolsView() {
                 </div>
             </div>
             <span style="font-size:10px; font-weight:700; background:rgba(0,0,0,0.2); color:${badgeColor}; padding:2px 8px; border-radius:10px;">
-                ${statusTag}
+                ${escHtml(statusTag)}
             </span>
         </div>`;
     }).join('');
@@ -3246,8 +3345,8 @@ function selectAllToolsAccounts(selectAll = true) {
         const mob = String(s.mobile || s.phone || '');
         const name = String(s.name || '').toLowerCase();
         if (query && !mob.includes(query) && !name.includes(query)) return false;
-        if (filter === 'new') return !s.total_orders || s.total_orders === 0;
-        if (filter === 'ordered') return s.total_orders && s.total_orders > 0;
+        if (filter === 'new') return !accIsOrdered(s);
+        if (filter === 'ordered') return accIsOrdered(s);
         if (filter === 'otp') return s.login_mode === 'otp' || !s.login_mode;
         if (filter === 'json') return s.login_mode === 'json';
         return true;
@@ -3348,13 +3447,14 @@ async function triggerBatchAction(actionName) {
     resultsList.innerHTML = mobiles.map(mob => {
         const acc = state.sessions.find(s => String(s.mobile || s.phone) === String(mob));
         const name = acc ? acc.name || 'User' : 'User';
+        const safeMobHtml = escHtml(mob);
         return `
-        <div id="prog_row_${mob}" class="tools-account-checkbox-item" style="padding:10px 12px;">
+        <div id="prog_row_${safeMobHtml}" class="tools-account-checkbox-item" style="padding:10px 12px;">
             <div style="display:flex; align-items:center; gap:10px;">
                 <i class="fa-solid fa-spinner fa-spin" style="color:var(--swiggy-blue); font-size:14px;"></i>
                 <div>
                     <div style="font-family:var(--font-heading); font-size:13px; font-weight:700; color:var(--text-main);">
-                        +91 ${mob} <span style="font-size:11px; font-weight:500; color:var(--text-muted); margin-left:4px;">(${name})</span>
+                        +91 ${safeMobHtml} <span style="font-size:11px; font-weight:500; color:var(--text-muted); margin-left:4px;">(${escHtml(name)})</span>
                     </div>
                 </div>
             </div>
@@ -3367,11 +3467,16 @@ async function triggerBatchAction(actionName) {
     progressModal.style.display = 'flex';
 
     try {
+        const normalizedAction = actionName === 'claim_breakfast'
+            ? 'breakfast'
+            : actionName === 'claim_night'
+            ? 'night'
+            : actionName;
         const res = await fetch('/api/tools/batch', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-                action: actionName,
+                action: normalizedAction,
                 mobiles: mobiles,
                 slot: toolsState.selectedSlot
             })
@@ -3386,9 +3491,9 @@ async function triggerBatchAction(actionName) {
 
             data.results.forEach(item => {
                 const mob = String(item.mobile || '');
-                const msg = item.message || '';
+                const msg = item.message || item.error || '';
                 const row = document.getElementById(`prog_row_${mob}`);
-                
+
                 if (item.success) {
                     successCount++;
                 } else {
