@@ -3,7 +3,7 @@ window.__gbxCartLoaded = true;
  * Swiggy Order Food — Cart tab
  * Shows the restaurant cart built in Search (sr.cart in search.js): items, delivery spot,
  * best coupon (auto-applied), bill, order preferences and UPI / Pay-on-Delivery availability.
- * Backend: /api/search/cart, /api/checkout/{coupons,apply_coupon,best_coupon,payment_options}
+ * Backend: /api/search/cart, /api/checkout/{coupons,apply_coupon,best_coupon,payment_options,price,place,confirm,payment_status,order_status,one/status}
  */
 
 const SC_PREFS_KEY = 'swiggy_cart_prefs';
@@ -23,6 +23,10 @@ const sc = {
     pollStop: false,
     order: null,
 };
+
+const scJsAttr = s => (typeof escJsAttr === 'function')
+    ? escJsAttr(s)
+    : srEsc(String(s ?? '').replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\r?\n/g, ' '));
 
 function scPrefs() {
     let p = {};
@@ -76,8 +80,11 @@ const scMoney = v => '₹' + (Math.round((Number(v) || 0) * 100) / 100).toLocale
 
 function renderCartView() {
     const has = !!state.activeSession;
-    scEl('cartNoAccountBanner').style.display = has ? 'none' : 'flex';
-    scEl('cartContent').style.display = has ? 'block' : 'none';
+    const banner = scEl('cartNoAccountBanner');
+    const content = scEl('cartContent');
+    if (!banner || !content) return;
+    banner.style.display = has ? 'none' : 'flex';
+    content.style.display = has ? 'block' : 'none';
     if (!has) return;
     srRestoreCart();   // no-op after the first time on this page load
     // one cart for every account (like Toing): items stay; only the Swiggy side priced on the other account is dropped
@@ -134,9 +141,9 @@ function scPricedFresh() {
 
 function scRenderAddr() {
     const t = scEl('scAddrTitle'), sub = scEl('scAddrSub');
-    if (!t) return;
+    if (!t || !sub) return;
     const card = t.closest('.sc-addr-card');
-    card.classList.toggle('pending', !!sc.addrPending);
+    if (card) card.classList.toggle('pending', !!sc.addrPending);
     if (sc.addrPending) {
         t.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> ' + srEsc(sc.addrPending);
         sub.textContent = 'Please wait…';
@@ -145,12 +152,12 @@ function scRenderAddr() {
     if (!sr.addr || !sr.addr.addressId) {
         t.textContent = 'Select Delivery Address';
         sub.textContent = sr.loc ? `Prices for ${sr.loc.title}. Pick a saved address to order` : 'Tap to choose a saved address';
-        card.classList.remove('set');
+        if (card) card.classList.remove('set');
         return;
     }
     t.textContent = `Delivering to ${sr.addr.title}`;
     sub.textContent = sr.addr.sub || '';
-    card.classList.add('set');
+    if (card) card.classList.add('set');
 }
 
 /* ── delivery address sheet: saved addresses only ── */
@@ -172,7 +179,10 @@ function scAddrRowHtml(a, i) {
     const name = formatTitleCase(a.receiver_name || a.name || (state.activeSession ? state.activeSession.name : '') || 'Receiver');
     const phone = scRecvPhone(a, state.activeMobile) || 'No receiver number';
     const text = scFullAddrText(a, 'Saved Address');
-    const on = sr.addr && ((!a.is_global && String(sr.addr.addressId) === String(a.id)) || (a.is_global && sr.addr.savedId === a.id));
+    const on = sr.addr && (
+        (!a.is_global && String(sr.addr.addressId || '') === String(a.id)) ||
+        (a.is_global && String(sr.addr.savedId || '') === String(a.id))
+    );
     return `<div class="addr-card sc-ad-card ${on ? 'active' : ''}" onclick="scPickAddr(${i})">
         <div class="addr-card-content">
             <div class="addr-card-info">
@@ -187,8 +197,10 @@ function scAddrRowHtml(a, i) {
 
 async function scOpenAddrSheet() {
     if (sc.addrPending) { showToast('Setting the delivery address, one moment…', false, 1400); return; }
-    scEl('scAddrSheet').classList.remove('hidden');
-    const list = scEl('scAddrList');
+    if (!state.activeMobile) { showToast('Select an account first', true); return; }
+    const sheet = scEl('scAddrSheet'), list = scEl('scAddrList');
+    if (!sheet || !list) return;
+    sheet.classList.remove('hidden');
     const mob = String(state.activeMobile);
     const draw = d => {
         const all = ((d && d.addresses) || []).filter(a => a.lat && a.lng);
@@ -200,7 +212,7 @@ async function scOpenAddrSheet() {
     // the cached list at once; a quiet re-check redraws the open sheet only when the list changed
     if (!addrCacheGet(mob)) list.innerHTML = srLoader('Loading your addresses');
     const d = await addrCached(mob, fresh => {
-        if (!fresh.is_expired && String(state.activeMobile) === mob && !scEl('scAddrSheet').classList.contains('hidden')) draw(fresh);
+        if (!fresh.is_expired && String(state.activeMobile) === mob && !sheet.classList.contains('hidden')) draw(fresh);
     }).catch(() => ({}));
     draw(d);
 }
@@ -240,7 +252,7 @@ function scUseAddr(acc, savedId) {
         savedId: savedId || '',
         addr: acc,
     };
-    localStorage.setItem(SR_ADDR_KEY, JSON.stringify(sr.addr));
+    try { localStorage.setItem(SR_ADDR_KEY, JSON.stringify(sr.addr)); } catch (e) { /* storage full */ }
 }
 
 async function scPickAddr(i) {
@@ -267,7 +279,7 @@ async function scPickAddr(i) {
                 lat: d.address.lat || base.lat, lng: d.address.lng || base.lng }, a.id);
             showToast(d.existing ? 'Delivery address updated' : 'Address added to account & selected', false, 1800);
         } else {
-            if (d.gone && sr.addr && sr.addr.savedId === a.id) { sr.addr = null; localStorage.removeItem(SR_ADDR_KEY); }
+            if (d.gone && sr.addr && String(sr.addr.savedId || '') === String(a.id)) { sr.addr = null; localStorage.removeItem(SR_ADDR_KEY); }
             showToast(d.error || 'Could not add this address to the account', true, 2400);
             scRenderAddr(); scRenderSections();
             return;
@@ -284,12 +296,13 @@ let scAddrLinkBusy = false;
 
 async function scAddAddrByLink() {
     const input = scEl('scAddrLinkInput'), btn = scEl('scAddrLinkBtn');
+    if (!input) return;
     const v = (input.value || '').trim();
     if (!v) { showToast('Paste an address link first', true); return; }
     if (!state.activeMobile) { showToast('Select an account first', true); return; }
     if (scAddrLinkBusy || sc.addrPending) return;
     scAddrLinkBusy = true;
-    btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i>';
+    if (btn) btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i>';
     sc.addrPending = 'Adding address to account';
     scRenderAddr(); scRenderSections();
     const ctl = new AbortController();
@@ -306,7 +319,7 @@ async function scAddAddrByLink() {
         clearTimeout(timer);
         scAddrLinkBusy = false;
         sc.addrPending = '';
-        btn.innerHTML = '<i class="fa-solid fa-arrow-right"></i>';
+        if (btn) btn.innerHTML = '<i class="fa-solid fa-arrow-right"></i>';
     }
     if (!d.success || !d.address || !d.address.id) {
         showToast(d.error || 'Could not add this address', true, 2400);
@@ -330,12 +343,14 @@ async function scAddAddrByLink() {
 let scLinkSeq = 0;
 
 async function scFetchGroupLink() {
-    const input = scEl('scLinkInput'), btn = document.querySelector('.sc-link-btn-go');
+    const input = scEl('scLinkInput');
+    if (!input) return;
+    const btn = (input.parentElement && input.parentElement.querySelector('.sc-link-btn-go')) || document.querySelector('.sc-link-btn-go');
     const v = (input.value || '').trim();
     if (!v) { showToast('Paste a group cart link first', true); return; }
     if (!srCartPoint()) { showToast('Select a location first', true); srOpenLocationSheet(); return; }
     const seq = ++scLinkSeq;
-    btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i>';
+    if (btn) btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i>';
     const ask = async leaveOld => {
         const ctl = new AbortController();
         const timer = setTimeout(() => ctl.abort(), leaveOld ? 45000 : 30000);   // never leave the field stuck on "loading"
@@ -360,31 +375,35 @@ async function scFetchGroupLink() {
         if (seq !== scLinkSeq) return;
     }
     if (d.success && d.left_old) showToast('Left old group cart · joining new group cart…', 'fa-arrows-rotate', 1800, true);
-    btn.innerHTML = '<i class="fa-solid fa-arrow-right"></i>';
+    if (btn) btn.innerHTML = '<i class="fa-solid fa-arrow-right"></i>';
     if (!d.success) { showToast(d.error || 'Could not read that group cart', true); return; }
+    if (!Array.isArray(d.items) || !d.items.length) { showToast('No items found in that group cart', true); return; }
+    const rest = d.restaurant || {};
     const afterLeave = d.left_old ? 1900 : 0;   // let the "left old group cart" note show before the items toast
 
     const apply = replace => {
         if (replace) srResetCart();
-        sr.cart.restaurant = d.restaurant;
+        sr.cart.restaurant = rest;
         sr.cart.mobile = String(state.activeMobile);
         const ids = [];
         d.items.forEach(it => {
-            const key = srLineKey(it.id, it.addons);
+            const addons = it.addons || [];
+            const variants = it.variants || [];
+            const key = srLineKey(it.id, addons, variants);
             const line = sr.cart.lines.find(l => l.key === key);
             if (line) line.quantity += it.quantity;
-            else sr.cart.lines.push({ key, id: it.id, name: it.name, image_id: it.image_id, price: it.price, is_veg: it.is_veg, addons: it.addons, variants: it.variants || [], quantity: it.quantity });
+            else sr.cart.lines.push({ key, id: it.id, name: it.name, image_id: it.image_id, price: it.price, is_veg: it.is_veg, addons, variants, quantity: it.quantity });
             ids.push(it.id);
         });
         input.value = '';
         srCartChanged(ids);
         const n = d.items.reduce((t, i) => t + i.quantity, 0);
-        setTimeout(() => showToast(`${d.left_old ? 'Joined new group cart · ' : ''}${n} item${n > 1 ? 's' : ''} added from ${d.restaurant.name}`, false, 1500), afterLeave);
+        setTimeout(() => showToast(`${d.left_old ? 'Joined new group cart · ' : ''}${n} item${n > 1 ? 's' : ''} added from ${rest.name || 'the restaurant'}`, false, 1500), afterLeave);
         if (d.skipped && d.skipped.length) setTimeout(() => showToast(`Unavailable: ${d.skipped.join(', ')}`, true, 1500), afterLeave + 1700);
     };
-    const other = sr.cart.restaurant && String(sr.cart.restaurant.id) !== String(d.restaurant.id) && sr.cart.lines.length;
+    const other = sr.cart.restaurant && rest.id && String(sr.cart.restaurant.id) !== String(rest.id) && sr.cart.lines.length;
     if (other) {
-        customConfirm('Replace cart items?', `Your cart has items from ${sr.cart.restaurant.name}. Clear it and use ${d.restaurant.name}'s group cart?`, () => apply(true), 'Replace');
+        customConfirm('Replace cart items?', `Your cart has items from ${sr.cart.restaurant.name}. Clear it and use ${rest.name || 'this'}'s group cart?`, () => apply(true), 'Replace');
     } else {
         apply(false);
     }
@@ -429,7 +448,7 @@ async function scEnsureAddrId() {
     if (d.success && d.address && d.address.id) {
         const addr = d.saved ? { ...(a.addr || {}), ...d.saved, id: String(d.address.id), address_id: String(d.address.id) } : a.addr;
         sr.addr = { ...sr.addr, addressId: String(d.address.id), addr };
-        localStorage.setItem(SR_ADDR_KEY, JSON.stringify(sr.addr));
+        try { localStorage.setItem(SR_ADDR_KEY, JSON.stringify(sr.addr)); } catch (e) { /* storage full */ }
         scRenderAddr();
         return true;
     }
@@ -553,7 +572,8 @@ async function scPrefetchCoupons() {
     const d = await scPost('/api/checkout/coupons');
     if (scCouponsFor() !== f || !d.success) return;   // another cart / account by now, or the call failed: keep what we have
     scKeepCoupons(d.coupons || [], scCartKey() === key ? key : '');
-    if (!scEl('scCouponSheet').classList.contains('hidden')) scRenderCoupons();
+    const sheet = scEl('scCouponSheet');
+    if (sheet && !sheet.classList.contains('hidden')) scRenderCoupons();
     scRenderSections();   // a card-only coupon now locks UPI / cash
 }
 
@@ -686,7 +706,8 @@ function scTakePriceAnswer(d, action, code, silent, sent) {
             }
         }
         srSaveCart(); srUpdateCartBar();
-        if (!srEl('srCartSheet').classList.contains('hidden')) srRenderCartSheet();
+        const cartSheet = srEl('srCartSheet');
+        if (cartSheet && !cartSheet.classList.contains('hidden')) srRenderCartSheet();
         return;
     }
     sr.cart.preOne = false;
@@ -706,7 +727,8 @@ function scTakePriceAnswer(d, action, code, silent, sent) {
     } else if (action === 'apply') {
         if (cp.valid) {
             srCloseSheet(null, 'scCouponSheet');
-            scEl('scCouponCode').value = '';
+            const codeEl = scEl('scCouponCode');
+            if (codeEl) codeEl.value = '';
             showToast(`${cp.code || code} applied · ${scMoney(cp.discount)} off`, 'fa-ticket', 1800);
         } else showToast(`${code} could not be applied`, true, 2200);
     } else {
@@ -714,15 +736,18 @@ function scTakePriceAnswer(d, action, code, silent, sent) {
         showToast(`${code} removed`, 'fa-ticket', 1800);
     }
     srSaveCart(); srUpdateCartBar();
-    if (!srEl('srCartSheet').classList.contains('hidden')) srRenderCartSheet();
+    const cartSheet = srEl('srCartSheet');
+    if (cartSheet && !cartSheet.classList.contains('hidden')) srRenderCartSheet();
 }
 
 // stale-while-revalidate: the list already here shows at once; it is fetched again when it was for another cart state
 async function scOpenCoupons() {
-    scEl('scCouponSheet').classList.remove('hidden');
+    const sheet = scEl('scCouponSheet'), listEl = scEl('scCouponList');
+    if (!sheet || !listEl) return;
+    sheet.classList.remove('hidden');
     const key = scCartKey(), f = scCouponsFor();
     const have = sc.coupons && sc.couponsFor === f;
-    if (have) scRenderCoupons(); else scEl('scCouponList').innerHTML = srLoader('Loading coupons');
+    if (have) scRenderCoupons(); else listEl.innerHTML = srLoader('Loading coupons');
     if ((have && sc.couponsKey === key) || sc.couponsLoading === key) return;
     sc.couponsLoading = key;
     const d = await scPost('/api/checkout/coupons');
@@ -730,7 +755,7 @@ async function scOpenCoupons() {
     if (scCouponsFor() !== f) return;   // another cart / account by now
     if (d.success) scKeepCoupons(d.coupons || [], scCartKey() === key ? key : '');
     else if (!have) scKeepCoupons([], '');   // shows "No coupons for this cart"; asked again next time
-    if (!scEl('scCouponSheet').classList.contains('hidden')) scRenderCoupons();
+    if (!sheet.classList.contains('hidden')) scRenderCoupons();
     scRenderSections();
 }
 
@@ -762,7 +787,7 @@ function scCouponCardOnly() {
     const pm = String(c.payment || '').split(',').map(x => x.trim()).filter(Boolean);
     const text = `${c.subtitle || ''} ${c.description || ''}`;
     const only = pm.length > 0 && pm.every(x => /card/i.test(x) && !/upi|cod|cash|wallet|netbank/i.test(x));
-    const using = / (using|on|with) [^.]{0,40} (credit|debit)?\s*cards? /i.test(text) && !/upi|cod|cash/i.test(text);
+    const using = /\b(using|on|with)\b[^.]{0,40}\b(?:(?:credit|debit)\s+)?cards?\b/i.test(text) && !/\b(upi|cod|cash|wallet|netbank)\b/i.test(text);
     return only || using ? code : '';
 }
 
@@ -821,7 +846,7 @@ async function scPay() {
             await loadWallet(true);
             if (scFeeLow()) {
                 sc.placing = false; scRenderPayBar();
-                showToast(`Add ₹${state.wallet.fee} order fee from the bot (min ₹${state.wallet.min_deposit || 9} deposit)`, true, 2500);
+                showToast(`Add ₹${state.wallet.fee} order fee from the bot (min ₹${state.wallet.min_deposit || 15} deposit)`, true, 2500);
                 return;
             }
             // the account, the cart or the tab changed during the read: this tap is void
@@ -841,6 +866,7 @@ async function scPay() {
 
 // a later "already finalized" answer must not wipe what the first one told us
 function scMerge(d) {
+    if (!sc.order) return;
     const f = d && d.finalized;
     const keep = sc.order.finalized;
     Object.assign(sc.order, d);
@@ -878,7 +904,7 @@ function scServerSnap() {
     return {
         restaurant: c.restaurant?.name || '',
         account_name: state.activeSession?.name || '',
-        items: c.lines.map(l => ({ name: l.name, quantity: l.quantity, price: srLinePrice(l) * l.quantity / 100, veg: !!l.is_veg, variants: (l.variants || []).map(v => v.name), addons: l.addons.map(x => ({ name: x.name, price: (x.price || 0) / 100 })) })),
+        items: c.lines.map(l => ({ name: l.name, quantity: l.quantity, price: srLinePrice(l) * l.quantity / 100, veg: !!l.is_veg, variants: (l.variants || []).map(v => v.name), addons: (l.addons || []).map(x => ({ name: x.name, price: (x.price || 0) / 100 })) })),
         bill_lines: (c.billLines || []).map(l => ({ label: SC_BILL_LABELS[l.key] || l.label, value: l.value, negative: !!l.negative, total: !!l.total })),
         coupon: c.coupon && c.coupon.valid ? c.coupon.code : '',
         cooking: String(c.cooking || '').trim(),
@@ -901,9 +927,8 @@ function scAddrCardHtml(snap) {
     const name = cap(a.receiver_name || a.name || snap.name || 'Receiver');
     const phone = scRecvPhone(a, snap.phone);
     const text = scFullAddrText(a, l.sub || '');
-    const pin = '';   // already in the full text
     return `<div class="sp-addr">
-        <div class="sp-addr-row"><span>Deliver To:</span><div>${srEsc(cap(text))}${srEsc(pin)}</div></div>
+        <div class="sp-addr-row"><span>Deliver To:</span><div>${srEsc(cap(text))}</div></div>
         <div class="sp-addr-row sp-addr-recv"><span>Receiver Contact:</span><div>${srEsc(name)}${phone ? ` | ${srEsc(phone)}` : ''}</div></div>
     </div>`;
 }
@@ -993,11 +1018,14 @@ function scPayWithoutCoupon(amount, card) {
 /* payment page (UPI) */
 
 function scShowPaymentPage() {
-    const o = sc.order, snap = o.snap;
+    const o = sc.order, payPage = scEl('scPayPage');
+    if (!o || !payPage) return;
+    const snap = o.snap || {};
     const card = o.method === 'card';
     const url = o.upi_url || '';
-    const qr = url ? `https://api.qrserver.com/v1/create-qr-code/?size=300x300&margin=0&data=${encodeURIComponent(url)}` : '';
-    scEl('scPayPage').innerHTML = `
+    const base = typeof BASE_PATH === 'string' ? BASE_PATH : '';
+    const qr = url ? `${base}/api/pay/qr?u=${encodeURIComponent(url)}` : '';
+    payPage.innerHTML = `
         <button type="button" class="sp-back" onclick="scLeavePayment()"><i class="fa-solid fa-arrow-left"></i> Back to Cart</button>
         ${card ? `<div class="card sp-qr-card">
             <div class="sp-title">Complete the card payment</div>
@@ -1020,8 +1048,8 @@ function scShowPaymentPage() {
             <div class="sp-wait" id="scPayState" style="display:none"></div>
         </div>`}
         <div class="card sp-card"><div class="sp-card-title"><i class="fa-solid fa-location-dot"></i> Selected Delivery Address</div>${scAddrCardHtml(snap)}</div>
-        <div class="card sp-card"><div class="sp-card-title"><i class="fa-solid fa-basket-shopping"></i> Order Items Summary</div>${snap.itemsHtml}</div>
-        <div class="card sp-card"><div class="sp-card-title"><i class="fa-solid fa-file-invoice-dollar"></i> Bill Details Breakdown</div>${snap.billHtml}</div>`;
+        <div class="card sp-card"><div class="sp-card-title"><i class="fa-solid fa-basket-shopping"></i> Order Items Summary</div>${snap.itemsHtml || ''}</div>
+        <div class="card sp-card"><div class="sp-card-title"><i class="fa-solid fa-file-invoice-dollar"></i> Bill Details Breakdown</div>${snap.billHtml || ''}</div>`;
     switchTab('payment');
     scStartWatch();
 }
@@ -1231,6 +1259,7 @@ function scStopWatch() {
 }
 
 function scStartWatch() {
+    if (!sc.order || !sc.order.order_id) return;
     const id = sc.order.order_id;
     if (!sc.order.created_at) sc.order.created_at = Date.now();
     scSavePending();
@@ -1328,6 +1357,21 @@ function scOnPayPage(o) {
     return !!(o && !o.left && state.activeTab === 'payment');
 }
 
+function scMarkAccountUsedLocal(mob) {
+    if (!mob) return;
+    const s = (state.sessions || []).find(x => String(x.mobile) === String(mob));
+    if (s) {
+        s.is_done = true;
+        s.is_ordered = true;
+        const nextCnt = Math.max(1, Number(s.order_count || s.orders_count || s.total_orders || 0));
+        s.order_count = nextCnt;
+        s.orders_count = nextCnt;
+        s.total_orders = nextCnt;
+        s.fc = null;
+        if (window.renderAccountsList) renderAccountsList();
+    }
+}
+
 function scPlacedOrQuiet() {
     if (scOnPayPage(sc.order)) { scOrderPlaced(); return; }
     const o = sc.order || {};
@@ -1341,16 +1385,14 @@ function scPlacedOrQuiet() {
     if (window.markWalletStale) markWalletStale();
     const amt = o.amount ? ` · ${scMoney(o.amount)}` : '';
     showToast(`Order placed${mob ? ' on +91 ' + mob : ''}${o.order_id ? ' (#' + o.order_id + ')' : ''}${amt}`, 'fa-circle-check', 4000, true);
-    if (mob) {   // that account is used now (the server marked it too); the active account and cart stay untouched
-        const s = (state.sessions || []).find(x => String(x.mobile) === String(mob));
-        if (s) { s.is_done = true; s.fc = null; if (window.renderAccountsList) renderAccountsList(); }
-    }
+    scMarkAccountUsedLocal(mob);   // that account is used now (the server marked it too); the active account and cart stay untouched
     if (window.loadHourOrdersCount) { try { loadHourOrdersCount(); } catch (e) { /* ignore */ } }
     if (sc.order && sc.order.order_id === o.order_id) sc.order = null;
 }
 
 async function scConfirmOrder(d) {
     if (d && d.confirmed) { scLog('order_confirmed', { how: d.how || 'payment_status' }); scClearPending(); scPlacedOrQuiet(); return; }
+    if (!sc.order) return;
     const id = sc.order.order_id;
     scPayState('<span class="sp-ring"></span> Payment received, confirming your order...');
     let r = null;
@@ -1402,15 +1444,16 @@ document.addEventListener('DOMContentLoaded', () => setTimeout(scResumePending, 
 /* order placed page */
 
 function scOrderPlaced() {
+    if (!sc.order) return;
     scLog('order_placed_shown');
     sc.placing = false; sc.pollStop = false;
     scStopWatch(); scClearPending();
-    const o = sc.order, snap = o.snap;
-    scOneForget((o.ctx && o.ctx.mobile) || state.activeMobile);   // a ₹1 One plan in this order changes the status
+    const o = sc.order, snap = o.snap || {};
+    const orderMob = (o.ctx && o.ctx.mobile) || state.activeMobile;
+    scOneForget(orderMob);   // a ₹1 One plan in this order changes the status
     if (window.markWalletStale) markWalletStale();   // the fee is taken: the next wallet read goes to the server
     if (sr.cart.cooking) { sr.cart.cooking = ''; srSaveCart(); }
-    const s = state.sessions.find(x => String(x.mobile) === String(state.activeMobile));
-    if (s) { s.is_done = true; s.fc = null; if (window.renderAccountsList) renderAccountsList(); }
+    scMarkAccountUsedLocal(orderMob);
     const fin = o.finalized || {};
     o.track = (fin.tracking_link || '').includes('/ofo/track/') ? fin.tracking_link : '';   // no fallback link: the real one or a Get link button
     scAfterOrderAddress(fin);
@@ -1421,27 +1464,30 @@ function scOrderPlaced() {
     srSaveCart();
     scOnCartReset();
     srUpdateCartBar();
-    scEl('scDonePage').innerHTML = `
-        <div id="scConfetti" class="sp-confetti"></div>
-        <div class="sp-hero">
-            <div class="sp-check"><i class="fa-solid fa-check"></i><span></span></div>
-            <h2>Order Placed!</h2>
-            <div class="odp-rest"><i class="fa-solid fa-store"></i>${srEsc(o.restaurant)}</div>
-            <p>${o.eta_min ? `Arriving in about ${srEsc(o.eta_min)} minutes 🛵` : 'Your food is on its way soon 🛵'}</p>
-        </div>
-        <div class="card sp-card"><div class="sp-card-title"><i class="fa-solid fa-file-invoice"></i> Order Information</div>
-            <div class="sp-row"><span>Order ID</span><b><span class="sp-id">#${srEsc(o.order_id)}</span><button type="button" class="odk-copy" onclick="scCopy('${srEsc(o.order_id)}', 'Order ID copied')" title="Copy"><i class="fa-regular fa-copy"></i></button></b></div>
-            <div class="sp-row"><span>Paid Via</span><b><span class="odk-pay">${o.method === 'cod' ? 'Cash on Delivery' : o.method === 'card' ? 'Card' : 'UPI'}</span></b></div>
-            ${snap.server && snap.server.cooking ? `<div class="sp-row"><span>Cooking Request</span><b>${srEsc(snap.server.cooking)}</b></div>` : ''}
-            <div class="sp-row"><span>Placed On</span><b>${srEsc(window.odTime ? odTime(Date.now()) : new Date().toLocaleString('en-IN'))}</b></div>
-            <div class="sp-row"><span>Tracking</span><b id="scTrackCell">${scTrackCellHtml()}</b></div>
-            <div class="sp-row" id="scDeRow"><span>Delivery Partner</span><b id="scDeName"><span class="od-muted">Not assigned yet</span></b></div>
-            <div class="sp-row sp-dash"><span>Live status</span><b id="scLiveStatus">Placed</b></div>
-        </div>
-        <div class="card sp-card"><div class="sp-card-title"><i class="fa-solid fa-location-dot"></i> Delivery Address</div>${scAddrCardHtml(snap)}</div>
-        <div class="card sp-card"><div class="sp-card-title"><i class="fa-solid fa-basket-shopping"></i> Ordered Items Summary</div>${snap.itemsHtml}</div>
-        <div class="card sp-card"><div class="sp-card-title"><i class="fa-solid fa-receipt"></i> Payment &amp; Bill Summary</div>${snap.billHtml}</div>
-        <button type="button" class="sp-btn primary sp-full" onclick="scCloseDone()"><i class="fa-solid fa-house"></i> Back to Home</button>`;
+    const donePage = scEl('scDonePage');
+    if (donePage) {
+        donePage.innerHTML = `
+            <div id="scConfetti" class="sp-confetti"></div>
+            <div class="sp-hero">
+                <div class="sp-check"><i class="fa-solid fa-check"></i><span></span></div>
+                <h2>Order Placed!</h2>
+                <div class="odp-rest"><i class="fa-solid fa-store"></i>${srEsc(o.restaurant)}</div>
+                <p>${o.eta_min ? `Arriving in about ${srEsc(o.eta_min)} minutes 🛵` : 'Your food is on its way soon 🛵'}</p>
+            </div>
+            <div class="card sp-card"><div class="sp-card-title"><i class="fa-solid fa-file-invoice"></i> Order Information</div>
+                <div class="sp-row"><span>Order ID</span><b><span class="sp-id">#${srEsc(o.order_id)}</span><button type="button" class="odk-copy" onclick="scCopy('${scJsAttr(o.order_id)}', 'Order ID copied')" title="Copy"><i class="fa-regular fa-copy"></i></button></b></div>
+                <div class="sp-row"><span>Paid Via</span><b><span class="odk-pay">${o.method === 'cod' ? 'Cash on Delivery' : o.method === 'card' ? 'Card' : 'UPI'}</span></b></div>
+                ${snap.server && snap.server.cooking ? `<div class="sp-row"><span>Cooking Request</span><b>${srEsc(snap.server.cooking)}</b></div>` : ''}
+                <div class="sp-row"><span>Placed On</span><b>${srEsc(window.odTime ? odTime(Date.now()) : new Date().toLocaleString('en-IN'))}</b></div>
+                <div class="sp-row"><span>Tracking</span><b id="scTrackCell">${scTrackCellHtml()}</b></div>
+                <div class="sp-row" id="scDeRow"><span>Delivery Partner</span><b id="scDeName"><span class="od-muted">Not assigned yet</span></b></div>
+                <div class="sp-row sp-dash"><span>Live status</span><b id="scLiveStatus">Placed</b></div>
+            </div>
+            <div class="card sp-card"><div class="sp-card-title"><i class="fa-solid fa-location-dot"></i> Delivery Address</div>${scAddrCardHtml(snap)}</div>
+            <div class="card sp-card"><div class="sp-card-title"><i class="fa-solid fa-basket-shopping"></i> Ordered Items Summary</div>${snap.itemsHtml || ''}</div>
+            <div class="card sp-card"><div class="sp-card-title"><i class="fa-solid fa-receipt"></i> Payment &amp; Bill Summary</div>${snap.billHtml || ''}</div>
+            <button type="button" class="sp-btn primary sp-full" onclick="scCloseDone()"><i class="fa-solid fa-house"></i> Back to Home</button>`;
+    }
     scRenderSteps(0);
     switchTab('success');
     scConfetti();
@@ -1481,9 +1527,10 @@ async function scGetLink() {
     const o = sc.order, btn = scEl('scGetLinkBtn');
     if (!o || (btn && btn.disabled)) return;
     if (btn) { btn.disabled = true; btn.innerHTML = '<i class="fa-solid fa-arrows-rotate fa-spin"></i> Fetching…'; }
+    const mob = (o.ctx && o.ctx.mobile) || state.activeMobile || '';
     let d = null;
     try {
-        d = await (await fetch(`/api/order_link/${encodeURIComponent(state.activeMobile)}/${encodeURIComponent(o.order_id)}`, { method: 'POST' })).json();
+        d = await (await fetch(`/api/order_link/${encodeURIComponent(mob)}/${encodeURIComponent(o.order_id)}`, { method: 'POST' })).json();
     } catch (e) { d = null; }
     if (d && d.success && d.tracking_link) { scSetTrack(d.tracking_link); showToast('Tracking link ready'); return; }
     const b = scEl('scGetLinkBtn');
@@ -1546,6 +1593,7 @@ function scRenderSteps(idx) {
 // only while this page is open and looked at: quick at first, every 20s for the first minutes, then every minute.
 // Leaving the page stops it (the Orders tab loads fresh on open; the server watches the rider either way).
 async function scTrackStatus() {
+    if (!sc.order || !sc.order.order_id) return;
     const id = sc.order.order_id;
     const gap = i => i < 2 ? 5000 : i < 10 ? 20000 : 60000;
     for (let i = 0; i < 60 && !sc.pollStop && sc.order && sc.order.order_id === id; i++) {
@@ -1635,7 +1683,8 @@ function scRenderOrder() {
     const c = sr.cart, r = c.restaurant || {};
     const count = c.lines.reduce((n, l) => n + l.quantity, 0);
     const total = c.lines.reduce((n, l) => n + srLinePrice(l) * l.quantity, 0);
-    scEl('scOrderHead').textContent = `${count} item${count > 1 ? 's' : ''} · ${srRs(total)}`;
+    const head = scEl('scOrderHead');
+    if (head) head.textContent = `${count} item${count > 1 ? 's' : ''} · ${srRs(total)}`;
     body.innerHTML = `
         <div class="sc-rest">
             <span class="sc-rest-img">${r.image ? `<img src="${srEsc(r.image)}" alt="" onerror="this.remove()">` : ''}<i class="fa-solid fa-store"></i></span>
@@ -1698,7 +1747,8 @@ function scRenderSections() {
         if (!btn) return;
         btn.disabled = lock;
         btn.classList.toggle('locked', lock);
-        btn.querySelector('i').classList.toggle('fa-spin', lock);
+        const ic = btn.querySelector('i');
+        if (ic) ic.classList.toggle('fa-spin', lock);
     });
     scRenderPayBar();
 }
@@ -1912,7 +1962,7 @@ function scBillHtml() {
     }
     // Swiggy's own bill rows (rendering_details) when present
     const lines = sr.cart.billLines || [];
-    const num = v => /^[\d.,]+$/.test(v) ? scMoney(parseFloat(v.replace(/,/g, ''))) : srEsc(v);
+    const num = v => { const s = String(v ?? ''); return /^[\d.,]+$/.test(s) ? scMoney(parseFloat(s.replace(/,/g, ''))) : srEsc(s); };
     const body = lines.length ? lines.map(l => `
         <div class="sc-bill-row ${l.total ? 'total' : ''} ${l.negative ? 'save' : ''}">
             <span>${srEsc(SC_BILL_LABELS[l.key] || l.label)}${l.note ? `<i class="sc-bill-note">${srEsc(l.note)}</i>` : ''}</span>
@@ -2015,7 +2065,9 @@ function scRenderPayBar() {
 }
 
 function scApplyTyped() {
-    const v = (scEl('scCouponCode').value || '').trim();
+    const codeEl = scEl('scCouponCode');
+    if (!codeEl) return;
+    const v = (codeEl.value || '').trim();
     if (!v) { showToast('Enter a coupon code first', true); return; }
     scApply(v.toUpperCase());
 }
@@ -2029,12 +2081,13 @@ function scRenderCoupons() {
     const applying = sc.applyingCode || '';
     const row = c => {
         const on = applied === c.code;
+        const safeCodeJs = scJsAttr(c.code);
         const action = on ? '<span class="sc-cpr-done"><i class="fa-solid fa-circle-check"></i></span>'
             : c.applicable ? (applying === c.code
                 ? '<button type="button" class="sc-cpr-apply busy" disabled><i class="fa-solid fa-spinner fa-spin"></i> Applying...</button>'
-                : `<button type="button" class="sc-cpr-apply" ${sc.couponBusy ? 'disabled' : ''} onclick="event.stopPropagation(); scApply('${srEsc(c.code)}')">Apply</button>`)
+                : `<button type="button" class="sc-cpr-apply" ${sc.couponBusy ? 'disabled' : ''} onclick="event.stopPropagation(); scApply('${safeCodeJs}')">Apply</button>`)
             : '<span class="sc-cpr-lock"><i class="fa-solid fa-lock"></i></span>';
-        const tap = c.applicable && !on && !sc.couponBusy ? ` onclick="scApply('${srEsc(c.code)}')"` : '';
+        const tap = c.applicable && !on && !sc.couponBusy ? ` onclick="scApply('${safeCodeJs}')"` : '';
         return `<div class="sc-cpr ${c.applicable ? '' : 'off'} ${on ? 'on' : ''} ${applying === c.code ? 'busy' : ''} ${c.applicable && !on ? 'tap' : ''}"${tap} title="${srEsc(c.description)}">
             <span class="sc-cpr-ico"><i class="fa-solid fa-ticket"></i></span>
             <span class="sc-cpr-text">
