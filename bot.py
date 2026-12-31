@@ -4,9 +4,12 @@ import asyncio
 import ast
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import contextvars
+import copy
 from datetime import datetime, timedelta, timezone
 import hashlib
+import hmac
 import html
+import http.cookiejar
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import inspect
 import io
@@ -66,9 +69,27 @@ MAX_WALLET_TOPUP = 50000.0
 MAX_UTR_ATTEMPTS = 3
 UTR_RECHECK_COOLDOWN_SECONDS = 10
 PAYMENT_SESSION_TTL_SECONDS = 15 * 60
+MAX_ZIP_FILES = 500
+MAX_ZIP_UNCOMPRESSED_BYTES = 25 * 1024 * 1024
+PROXY_CACHE_TTL_SECONDS = 5.0
+MAX_QR_TEXT_LEN = 2048
 
 UPI_ID_RE = re.compile(r"^[a-zA-Z0-9._-]{2,256}@[a-zA-Z]{2,64}$")
 UTR_RE = re.compile(r"^\d{12}$")
+UPI_PKG_RE = re.compile(r"^[a-zA-Z0-9._]{1,128}$")
+
+# ─── CONCURRENCY LOCKS & PER-ACCOUNT COOKIE JARS ───
+_MEM_LOCK = threading.RLock()
+_CACHE_LOCK = threading.Lock()
+_PROXY_CACHE_LOCK = threading.Lock()
+_WALLET_LOCK = threading.RLock()
+_COUPON_LOCK = threading.RLock()
+_DEPOSIT_LOCK = threading.RLock()
+_ACCOUNT_LOCKS_GUARD = threading.Lock()
+_ACCOUNT_LOCKS: Dict[str, threading.Lock] = {}
+_COOKIE_JARS_GUARD = threading.Lock()
+_ACCOUNT_COOKIE_JARS: Dict[str, http.cookiejar.CookieJar] = {}
+_proxy_pool_cache: Dict[str, Any] = {"list": [], "expires_at": 0.0, "loaded": False}
 
 SWIGGY_BASES = {
     "profile": "https://profile.swiggy.com",
@@ -151,6 +172,54 @@ ALL_MENU_LABELS = {
     MENU_TEXT_BULK_EXPORT,
     MENU_TEXT_WEB,
 }
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    try:
+        if val is None or val == "":
+            return default
+        return int(val)
+    except (ValueError, TypeError):
+        return default
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    try:
+        if val is None or val == "":
+            return default
+        out = float(val)
+        return out if math.isfinite(out) else default
+    except (ValueError, TypeError):
+        return default
+
+
+def _get_account_lock(uid: str, mobile: str) -> threading.Lock:
+    clean_m = re.sub(r"\D", "", str(mobile or ""))[-10:] or "default"
+    lock_key = f"{uid}:{clean_m}"
+    with _ACCOUNT_LOCKS_GUARD:
+        lock = _ACCOUNT_LOCKS.get(lock_key)
+        if lock is None:
+            lock = threading.Lock()
+            _ACCOUNT_LOCKS[lock_key] = lock
+        return lock
+
+
+def _get_account_cookie_jar(uid: str, mobile: str) -> http.cookiejar.CookieJar:
+    clean_m = re.sub(r"\D", "", str(mobile or ""))[-10:] or "default"
+    jar_key = f"{uid}:{clean_m}"
+    with _COOKIE_JARS_GUARD:
+        jar = _ACCOUNT_COOKIE_JARS.get(jar_key)
+        if jar is None:
+            jar = http.cookiejar.CookieJar()
+            _ACCOUNT_COOKIE_JARS[jar_key] = jar
+        return jar
+
+
+def _clear_account_cookie_jar(uid: str, mobile: str) -> None:
+    clean_m = re.sub(r"\D", "", str(mobile or ""))[-10:] or "default"
+    jar_key = f"{uid}:{clean_m}"
+    with _COOKIE_JARS_GUARD:
+        _ACCOUNT_COOKIE_JARS.pop(jar_key, None)
 
 
 def get_mini_web_url() -> str:
@@ -336,23 +405,105 @@ _proxy_ctx: contextvars.ContextVar[str] = contextvars.ContextVar("swiggy_proxy",
 _proxy_pool_ctx: contextvars.ContextVar[List[str]] = contextvars.ContextVar("swiggy_proxy_pool", default=[])
 
 
+def _encode_proxy_userinfo(user: str, password: str) -> str:
+    # Keep ";" unescaped in usernames so sticky syntax like user;sessid.123 stays intact,
+    # while percent-encoding characters that break urllib ProxyHandler (%, @, #, ?, /, :, space).
+    enc_user = urllib.parse.quote(urllib.parse.unquote(user), safe=";.,_-~")
+    enc_pass = urllib.parse.quote(urllib.parse.unquote(password), safe=".,_-~")
+    return f"{enc_user}:{enc_pass}"
+
+
+def _rebuild_proxy_url(scheme: str, host: str, port: Optional[int], user: str = "", password: str = "") -> Optional[str]:
+    clean_host = (host or "").strip()
+    if not clean_host:
+        return None
+    if ":" in clean_host and not clean_host.startswith("["):
+        clean_host = f"[{clean_host}]"
+    netloc = f"{clean_host}:{port}" if port is not None else clean_host
+    if user != "" or password != "":
+        netloc = f"{_encode_proxy_userinfo(user, password)}@{netloc}"
+    return f"{scheme}://{netloc}"
+
+
+def _parse_proxy_parts(proxy_url: str) -> Optional[Tuple[str, str, Optional[int], str, str]]:
+    if not proxy_url:
+        return None
+    try:
+        sp = urllib.parse.urlsplit(proxy_url)
+    except ValueError:
+        return None
+    scheme = (sp.scheme or "").lower()
+    if scheme not in ("http", "https", "socks5", "socks5h", "socks4", "socks4a"):
+        return None
+    host = sp.hostname
+    if not host:
+        return None
+    try:
+        port = sp.port
+    except ValueError:
+        return None
+    user = urllib.parse.unquote(sp.username) if sp.username is not None else ""
+    password = urllib.parse.unquote(sp.password) if sp.password is not None else ""
+    return scheme, host, port, user, password
+
+
 def _normalize_proxy(line: str) -> Optional[str]:
-    line = (line or "").strip().strip("`").strip('"').strip("'")
+    line = (line or "").strip().strip("`").strip('"').strip("'").rstrip("/")
     if not line:
         return None
     low = line.lower()
-    for scheme in ("https://", "http://", "socks5://", "socks4://"):
+
+    # 1) Explicit scheme: http://, https://, socks5://, socks4://
+    for scheme in ("https://", "http://", "socks5h://", "socks5://", "socks4a://", "socks4://"):
         if low.startswith(scheme):
             real = "http" if scheme == "https://" else scheme[:-3]
-            return f"{real}://{line[len(scheme):]}"
-    parts = line.split(":")
+            rest = line[len(scheme):].strip().rstrip("/")
+            if not rest:
+                return None
+            # Handle credentials containing raw "@", "#", "?", "/" by splitting on the LAST "@".
+            if "@" in rest:
+                creds, hostport = rest.rsplit("@", 1)
+                if ":" in creds:
+                    user, password = creds.split(":", 1)
+                else:
+                    user, password = creds, ""
+            else:
+                user, password, hostport = "", "", rest
+            host_sp = urllib.parse.urlsplit(f"{real}://{hostport}")
+            try:
+                port = host_sp.port
+            except ValueError:
+                return None
+            if not host_sp.hostname:
+                return None
+            return _rebuild_proxy_url(real, host_sp.hostname, port, user, password)
+
+    # 2) user:pass@host:port (without scheme; splits on the LAST "@")
+    if "@" in line:
+        creds, hostport = line.rsplit("@", 1)
+        if ":" in creds:
+            user, password = creds.split(":", 1)
+        else:
+            user, password = creds, ""
+        host_sp = urllib.parse.urlsplit(f"http://{hostport.strip().rstrip('/')}")
+        try:
+            port = host_sp.port
+        except ValueError:
+            return None
+        if not host_sp.hostname:
+            return None
+        return _rebuild_proxy_url("http", host_sp.hostname, port, user, password)
+
+    # 3) ip:port:user:pass (preserve ":" inside password if present)
+    parts = line.split(":", 3)
     if len(parts) == 4 and parts[1].isdigit():
         h, p, u, pw = parts
-        return f"http://{u}:{pw}@{h}:{p}"
-    if "@" in line:
-        return f"http://{line}"
+        return _rebuild_proxy_url("http", h.strip(), int(p), u, pw)
+
+    # 4) ip:port
     if len(parts) == 2 and parts[1].isdigit():
-        return f"http://{line}"
+        return _rebuild_proxy_url("http", parts[0].strip(), int(parts[1]))
+
     return None
 
 
@@ -360,22 +511,19 @@ def _gateway_sticky_proxy(raw_proxy: str, phone: str) -> Optional[str]:
     norm = _normalize_proxy(raw_proxy)
     if not norm:
         return None
-    m = re.match(r"^(https?://)([^:@/]+)(:)([^@]+)@(.+)$", norm)
-    if not m:
+    parsed = _parse_proxy_parts(norm)
+    if not parsed:
         return norm
-    scheme, user, colon, pw, host = m.groups()
-    host_only, _, port_str = host.partition(":")
-    try:
-        port_int = int(port_str) if port_str else 0
-    except ValueError:
-        port_int = 0
-    if not (10000 <= port_int <= 19999):
+    scheme, host, port, user, password = parsed
+    # BUG FIX: Never mutate username or port on arbitrary proxies that happen to use ports 10000-19999.
+    # Doing so broke standard proxies with 407 Proxy Auth Required or Connection Refused on single & bulk claims.
+    # Only substitute the session ID when the saved proxy username explicitly opts into ";sessid.".
+    if scheme not in ("http", "https") or ";sessid." not in user:
         return norm
     digits = re.sub(r"\D", "", str(phone)) or "10000"
-    port = 10000 + (int(digits) % 10000)
     sid = digits[:12] or "1"
-    base_user = user.split(";sessid.")[0]
-    return f"{scheme}{base_user};sessid.{sid}{colon}{pw}@{host_only}:{port}"
+    new_user = re.sub(r";sessid\.[^;]*", f";sessid.{sid}", user, count=1)
+    return _rebuild_proxy_url(scheme, host, port, new_user, password) or norm
 
 
 def pick_phone_proxy(proxy_pool: List[str], phone: str) -> str:
@@ -409,9 +557,51 @@ class ProxyPinScope:
             _proxy_pool_ctx.reset(self._pool_tok)
 
 
-def _urlopen_with_proxy(req: urlrequest.Request, timeout: int = 15, proxy_url: str = "") -> Any:
-    if proxy_url and proxy_url.lower().startswith("http"):
-        opener = urlrequest.build_opener(urlrequest.ProxyHandler({"http": proxy_url, "https": proxy_url}))
+def _urlopen_with_proxy(
+    req: urlrequest.Request,
+    timeout: int = 15,
+    proxy_url: str = "",
+    cookie_jar: Optional[http.cookiejar.CookieJar] = None,
+) -> Any:
+    handlers: List[Any] = []
+    if cookie_jar is not None:
+        handlers.append(urlrequest.HTTPCookieProcessor(cookie_jar))
+
+    if proxy_url:
+        parsed = _parse_proxy_parts(proxy_url)
+        if not parsed:
+            raise RuntimeError(f"Invalid proxy URL: {proxy_url}")
+        scheme, host, port, user, password = parsed
+        if scheme in ("http", "https"):
+            handlers.append(urlrequest.ProxyHandler({"http": proxy_url, "https": proxy_url}))
+            opener = urlrequest.build_opener(*handlers)
+            return opener.open(req, timeout=timeout)
+        if scheme in ("socks4", "socks4a", "socks5", "socks5h"):
+            try:
+                import socks  # type: ignore[import-not-found]
+                from sockshandler import SocksiPyHandler  # type: ignore[import-not-found]
+            except ImportError as exc:
+                raise RuntimeError("SOCKS proxy requires PySocks (pip install PySocks).") from exc
+            if port is None:
+                raise RuntimeError("SOCKS proxy port is missing.")
+            proxy_type = socks.SOCKS5 if scheme.startswith("socks5") else socks.SOCKS4
+            rdns = scheme in ("socks5h", "socks4a", "socks5")
+            handlers.append(
+                SocksiPyHandler(
+                    proxy_type,
+                    host,
+                    port,
+                    rdns=rdns,
+                    username=user or None,
+                    password=password or None,
+                )
+            )
+            opener = urlrequest.build_opener(*handlers)
+            return opener.open(req, timeout=timeout)
+        raise RuntimeError(f"Unsupported proxy scheme: {scheme}")
+
+    if handlers:
+        opener = urlrequest.build_opener(*handlers)
         return opener.open(req, timeout=timeout)
     return urlrequest.urlopen(req, timeout=timeout)
 
@@ -423,6 +613,7 @@ def _swiggy_http_json(
     body: Optional[Dict[str, Any]] = None,
     phone_seed: str = "guest",
     timeout: int = 15,
+    cookie_jar: Optional[http.cookiejar.CookieJar] = None,
 ) -> Tuple[bool, int, Dict[str, Any]]:
     pool = get_proxy_pool()
     with ProxyPinScope(pool, phone_seed) as pinned:
@@ -430,7 +621,7 @@ def _swiggy_http_json(
         payload = json.dumps(body).encode("utf-8") if body is not None else None
         req = urlrequest.Request(url, data=payload, method=method, headers=req_headers)
         try:
-            with _urlopen_with_proxy(req, timeout=timeout, proxy_url=pinned) as resp:
+            with _urlopen_with_proxy(req, timeout=timeout, proxy_url=pinned, cookie_jar=cookie_jar) as resp:
                 raw = resp.read().decode("utf-8", errors="ignore")
                 parsed = json.loads(raw) if raw else {}
                 return True, int(resp.status), parsed if isinstance(parsed, dict) else {"data": parsed}
@@ -445,13 +636,28 @@ def _swiggy_http_json(
             return False, 0, {"error": str(e)}
 
 
-def get_proxy_pool() -> List[str]:
-    doc = fb_ref("config/proxies").get()
+def get_proxy_pool(force_refresh: bool = False) -> List[str]:
+    now = time.time()
+    with _PROXY_CACHE_LOCK:
+        if not force_refresh and _proxy_pool_cache["loaded"] and now < float(_proxy_pool_cache["expires_at"]):
+            return list(_proxy_pool_cache["list"])
+    try:
+        doc = fb_ref("config/proxies").get()
+    except Exception as e:
+        logger.warning(f"Failed to read proxy pool from Firebase: {e}")
+        with _PROXY_CACHE_LOCK:
+            return list(_proxy_pool_cache["list"])
+    raw_list: List[Any] = []
     if isinstance(doc, dict) and isinstance(doc.get("list"), list):
-        return [p for p in (_normalize_proxy(x) for x in doc["list"]) if p]
-    if isinstance(doc, list):
-        return [p for p in (_normalize_proxy(x) for x in doc) if p]
-    return []
+        raw_list = doc["list"]
+    elif isinstance(doc, list):
+        raw_list = doc
+    clean = [p for p in (_normalize_proxy(x) for x in raw_list) if p]
+    with _PROXY_CACHE_LOCK:
+        _proxy_pool_cache["list"] = clean
+        _proxy_pool_cache["expires_at"] = now + PROXY_CACHE_TTL_SECONDS
+        _proxy_pool_cache["loaded"] = True
+    return list(clean)
 
 
 def save_proxy_pool(proxy_list: List[str]) -> List[str]:
@@ -471,6 +677,10 @@ def save_proxy_pool(proxy_list: List[str]) -> List[str]:
             "updatedAt": datetime.now(timezone.utc).isoformat(),
         },
     )
+    with _PROXY_CACHE_LOCK:
+        _proxy_pool_cache["list"] = list(clean)
+        _proxy_pool_cache["expires_at"] = time.time() + PROXY_CACHE_TTL_SECONDS
+        _proxy_pool_cache["loaded"] = True
     return clean
 
 
@@ -702,7 +912,9 @@ def code_to_firebase_key(code: str) -> str:
     return hashlib.sha256(stripped.encode("utf-8")).hexdigest()[:32]
 
 
-def _extract_text_blobs_from_bytes(filename: str, data: bytes) -> list[str]:
+def _extract_text_blobs_from_bytes(filename: str, data: bytes, _budget: Optional[List[int]] = None) -> list[str]:
+    if _budget is None:
+        _budget = [0, 0]  # [file_count, total_uncompressed_bytes]
     name = (filename or "").lower()
     if name.endswith(".zip"):
         blobs: list[str] = []
@@ -710,8 +922,16 @@ def _extract_text_blobs_from_bytes(filename: str, data: bytes) -> list[str]:
             for info in zf.infolist():
                 if info.is_dir():
                     continue
+                _budget[0] += 1
+                if _budget[0] > MAX_ZIP_FILES:
+                    raise ValueError(f"ZIP contains too many files (max {MAX_ZIP_FILES}).")
+                if info.file_size > MAX_ZIP_UNCOMPRESSED_BYTES or (_budget[1] + info.file_size) > MAX_ZIP_UNCOMPRESSED_BYTES:
+                    raise ValueError("ZIP uncompressed content exceeds safety limit.")
                 inner = zf.read(info.filename)
-                blobs.extend(_extract_text_blobs_from_bytes(info.filename, inner))
+                _budget[1] += len(inner)
+                if _budget[1] > MAX_ZIP_UNCOMPRESSED_BYTES:
+                    raise ValueError("ZIP uncompressed content exceeds safety limit.")
+                blobs.extend(_extract_text_blobs_from_bytes(info.filename, inner, _budget))
         return blobs
     for enc in ("utf-8", "utf-8-sig", "latin-1"):
         try:
@@ -863,22 +1083,24 @@ class StoreNode:
                 return {k: _from_fs_val(v) for k, v in (raw.get("fields") or {}).items()}
             except Exception:
                 pass
-        cur: Any = _MEM_STORE
-        for p in parts:
-            if not isinstance(cur, dict) or p not in cur:
-                return None
-            cur = cur[p]
-        return cur
+        with _MEM_LOCK:
+            cur: Any = _MEM_STORE
+            for p in parts:
+                if not isinstance(cur, dict) or p not in cur:
+                    return None
+                cur = cur[p]
+            return copy.deepcopy(cur)
 
     def set(self, value: Any) -> None:
         parts = self.path.split("/")
-        cur = _MEM_STORE
-        for p in parts[:-1]:
-            cur = cur.setdefault(p, {})
-        if value is None:
-            cur.pop(parts[-1], None)
-        else:
-            cur[parts[-1]] = value
+        with _MEM_LOCK:
+            cur = _MEM_STORE
+            for p in parts[:-1]:
+                cur = cur.setdefault(p, {})
+            if value is None:
+                cur.pop(parts[-1], None)
+            else:
+                cur[parts[-1]] = copy.deepcopy(value)
         if _FIREBASE_ADMIN_READY:
             try:
                 firebase_db.reference(self.path).set(value)
@@ -894,8 +1116,8 @@ class StoreNode:
                     method="PUT",
                     headers={"Content-Type": "application/json"},
                 )
-                urlrequest.urlopen(req, timeout=6)
-                return
+                with urlrequest.urlopen(req, timeout=6):
+                    return
             except Exception:
                 pass
         if len(parts) == 2 and isinstance(value, dict):
@@ -908,24 +1130,101 @@ class StoreNode:
                     method="PATCH",
                     headers={"Content-Type": "application/json"},
                 )
-                urlrequest.urlopen(req, timeout=6)
+                with urlrequest.urlopen(req, timeout=6):
+                    pass
             except Exception:
                 pass
 
     def update(self, updates: dict[str, Any]) -> None:
-        cur_val = self.get()
-        if not isinstance(cur_val, dict):
-            cur_val = {}
-        for k, v in updates.items():
-            if "/" in k:
-                segs = k.split("/")
-                t = cur_val
-                for s in segs[:-1]:
-                    t = t.setdefault(s, {})
-                t[segs[-1]] = v
-            else:
-                cur_val[k] = v
-        self.set(cur_val)
+        if not isinstance(updates, dict) or not updates:
+            return
+        parts = self.path.split("/")
+        # Update local mirror atomically under lock.
+        with _MEM_LOCK:
+            cur = _MEM_STORE
+            for p in parts:
+                nxt = cur.get(p)
+                if not isinstance(nxt, dict):
+                    nxt = {}
+                    cur[p] = nxt
+                cur = nxt
+            for k, v in updates.items():
+                if "/" in k:
+                    segs = k.strip("/").split("/")
+                    t = cur
+                    for s in segs[:-1]:
+                        nxt = t.get(s)
+                        if not isinstance(nxt, dict):
+                            nxt = {}
+                            t[s] = nxt
+                        t = nxt
+                    if v is None:
+                        t.pop(segs[-1], None)
+                    else:
+                        t[segs[-1]] = copy.deepcopy(v)
+                else:
+                    if v is None:
+                        cur.pop(k, None)
+                    else:
+                        cur[k] = copy.deepcopy(v)
+        # Use native Firebase RTDB atomic multi-path update when available.
+        if _FIREBASE_ADMIN_READY:
+            try:
+                firebase_db.reference(self.path).update(updates)
+                return
+            except Exception as e:
+                logger.warning(f"RTDB update error ({self.path}): {e}")
+        # REST fallback: use HTTP PATCH so sibling keys are not overwritten.
+        if FIREBASE_DB_URL:
+            try:
+                data = json.dumps(updates).encode("utf-8")
+                req = urlrequest.Request(
+                    _rtdb_url(self.path),
+                    data=data,
+                    method="PATCH",
+                    headers={"Content-Type": "application/json"},
+                )
+                with urlrequest.urlopen(req, timeout=6):
+                    return
+            except Exception:
+                pass
+        # Firestore 2-segment fallback.
+        if len(parts) == 2:
+            cur_val = self.get()
+            if not isinstance(cur_val, dict):
+                cur_val = {}
+            for k, v in updates.items():
+                if "/" in k:
+                    segs = k.strip("/").split("/")
+                    t = cur_val
+                    for s in segs[:-1]:
+                        nxt = t.get(s)
+                        if not isinstance(nxt, dict):
+                            nxt = {}
+                            t[s] = nxt
+                        t = nxt
+                    if v is None:
+                        t.pop(segs[-1], None)
+                    else:
+                        t[segs[-1]] = v
+                else:
+                    if v is None:
+                        cur_val.pop(k, None)
+                    else:
+                        cur_val[k] = v
+            col, doc_id = parts
+            try:
+                data = json.dumps({"fields": _to_fs_fields(cur_val)}).encode("utf-8")
+                req = urlrequest.Request(
+                    _firestore_doc_url(col, doc_id),
+                    data=data,
+                    method="PATCH",
+                    headers={"Content-Type": "application/json"},
+                )
+                with urlrequest.urlopen(req, timeout=6):
+                    pass
+            except Exception:
+                pass
 
 
 def fb_ref(path: str) -> StoreNode:
@@ -938,9 +1237,10 @@ def list_all_user_ids() -> list[str]:
         node_val = fb_ref(bucket).get()
         if isinstance(node_val, dict):
             ids.update(str(k) for k in node_val.keys())
-        mem = _MEM_STORE.get(bucket) or {}
-        if isinstance(mem, dict):
-            ids.update(str(k) for k in mem.keys())
+        with _MEM_LOCK:
+            mem = _MEM_STORE.get(bucket) or {}
+            if isinstance(mem, dict):
+                ids.update(str(k) for k in mem.keys())
         try:
             req = urlrequest.Request(_firestore_list_url(bucket), method="GET")
             with urlrequest.urlopen(req, timeout=6) as resp:
@@ -974,12 +1274,12 @@ def canonical_session_record(uid: str, mobile: str, raw: Dict[str, Any], login_m
         "login_mode": str(raw.get("login_mode") or login_mode),
         "is_done": bool(raw.get("is_done", False)),
         "is_ordered": bool(raw.get("is_ordered", False)),
-        "order_count": int(raw.get("order_count", 0) or 0),
+        "order_count": _safe_int(raw.get("order_count", 0), 0),
         "updatedAt": datetime.now(timezone.utc).isoformat(),
     }
 
 
-def check_swiggy_session_and_orders(mobile: str, session: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
+def check_swiggy_session_and_orders(mobile: str, session: Dict[str, Any], cookie_jar: Optional[http.cookiejar.CookieJar] = None) -> Tuple[str, Dict[str, Any]]:
     """
     Returns (status, updated_session):
       - status: 'expired' | 'used' | 'fresh' | 'unknown'
@@ -992,6 +1292,7 @@ def check_swiggy_session_and_orders(mobile: str, session: Dict[str, Any]) -> Tup
         headers=build_swiggy_headers(mobile, session),
         phone_seed=mobile,
         timeout=10,
+        cookie_jar=cookie_jar,
     )
     if code in (401, 403):
         return "expired", session
@@ -1004,7 +1305,7 @@ def check_swiggy_session_and_orders(mobile: str, session: Dict[str, Any]) -> Tup
         if len(orders) > 0:
             session["is_done"] = True
             session["is_ordered"] = True
-            session["order_count"] = max(1, int(session.get("order_count", 0) or 0))
+            session["order_count"] = max(1, _safe_int(session.get("order_count", 0), 0))
             return "used", session
         session["is_done"] = False
         session["is_ordered"] = False
@@ -1031,8 +1332,9 @@ _night_campaign_cache: Dict[str, Any] = {"campaign": "", "expires_at": 0.0}
 
 
 def resolve_late_night_campaign() -> str:
-    if _night_campaign_cache["campaign"] and time.time() < float(_night_campaign_cache["expires_at"]):
-        return str(_night_campaign_cache["campaign"])
+    with _CACHE_LOCK:
+        if _night_campaign_cache["campaign"] and time.time() < float(_night_campaign_cache["expires_at"]):
+            return str(_night_campaign_cache["campaign"])
     req = urlrequest.Request(
         LATE_NIGHT_OFFER_PAGE,
         headers={"User-Agent": EVENT_UA, "Accept": "text/html"},
@@ -1070,15 +1372,16 @@ def resolve_late_night_campaign() -> str:
             s_dt = datetime.fromisoformat(str(b.get("startTime", "")).replace("Z", "+00:00"))
             e_dt = datetime.fromisoformat(str(b.get("endTime", "")).replace("Z", "+00:00"))
             if s_dt <= now_dt < e_dt:
-                day = int(b.get("day") or 0)
+                day = _safe_int(b.get("day"), 0)
                 break
         except Exception:
             continue
     if not day:
         raise RuntimeError("Outside campaign day boundaries")
     campaign = f"{prefix}{day}"
-    _night_campaign_cache["campaign"] = campaign
-    _night_campaign_cache["expires_at"] = time.time() + 300
+    with _CACHE_LOCK:
+        _night_campaign_cache["campaign"] = campaign
+        _night_campaign_cache["expires_at"] = time.time() + 300
     return campaign
 
 
@@ -1111,26 +1414,27 @@ def claim_late_night_for_session(uid: str, mobile: str, slot: int = 1) -> Dict[s
         headers["sid"] = str(doc["sid"])
 
     pool = get_proxy_pool()
+    cookie_jar = _get_account_cookie_jar(uid, clean_m)
     with ProxyPinScope(pool, clean_m) as pinned:
         check_url = f"{LATE_NIGHT_NOTIFY_URL}?campaign={urllib.parse.quote(campaign)}"
         try:
             req_chk = urlrequest.Request(check_url, headers=headers, method="GET")
-            with _urlopen_with_proxy(req_chk, timeout=12, proxy_url=pinned) as r_chk:
+            with _urlopen_with_proxy(req_chk, timeout=12, proxy_url=pinned, cookie_jar=cookie_jar) as r_chk:
                 chk_json = json.loads(r_chk.read().decode("utf-8", errors="ignore") or "{}")
             if chk_json.get("shouldNotify") is True and chk_json.get("value"):
                 save_child(
                     f"offer_claims/{uid}",
                     f"{clean_m}_night",
-                    {"mobile": clean_m, "offer": "night", "status": "already", "slot": int(slot), "campaign": campaign, "created_at": now_ist_str()},
+                    {"mobile": clean_m, "offer": "night", "status": "already", "slot": _safe_int(slot, 1), "campaign": campaign, "created_at": now_ist_str()},
                 )
                 return {"mobile": clean_m, "success": True, "status": "already", "message": "Already voted"}
         except Exception:
             pass
 
-        payload = json.dumps({"campaign": campaign, "value": int(slot) or 1, "note": ""}).encode("utf-8")
+        payload = json.dumps({"campaign": campaign, "value": _safe_int(slot, 1) or 1, "note": ""}).encode("utf-8")
         try:
             req_vote = urlrequest.Request(LATE_NIGHT_NOTIFY_URL, data=payload, headers=headers, method="POST")
-            with _urlopen_with_proxy(req_vote, timeout=15, proxy_url=pinned) as r_vote:
+            with _urlopen_with_proxy(req_vote, timeout=15, proxy_url=pinned, cookie_jar=cookie_jar) as r_vote:
                 vote_raw = r_vote.read().decode("utf-8", errors="ignore")
                 vote_json = json.loads(vote_raw) if vote_raw else {}
                 http_code = int(r_vote.status)
@@ -1151,7 +1455,7 @@ def claim_late_night_for_session(uid: str, mobile: str, slot: int = 1) -> Dict[s
     save_child(
         f"offer_claims/{uid}",
         f"{clean_m}_night",
-        {"mobile": clean_m, "offer": "night", "status": "claimed", "slot": int(slot), "campaign": campaign, "created_at": now_ist_str()},
+        {"mobile": clean_m, "offer": "night", "status": "claimed", "slot": _safe_int(slot, 1), "campaign": campaign, "created_at": now_ist_str()},
     )
     return {"mobile": clean_m, "success": True, "status": "claimed", "message": "Claimed for tonight"}
 
@@ -1161,8 +1465,9 @@ _breakfast_campaign_cache: Dict[str, Any] = {"campaign": "", "expires_at": 0.0}
 
 
 def resolve_breakfast_campaign() -> str:
-    if _breakfast_campaign_cache["campaign"] and time.time() < float(_breakfast_campaign_cache["expires_at"]):
-        return str(_breakfast_campaign_cache["campaign"])
+    with _CACHE_LOCK:
+        if _breakfast_campaign_cache["campaign"] and time.time() < float(_breakfast_campaign_cache["expires_at"]):
+            return str(_breakfast_campaign_cache["campaign"])
     req = urlrequest.Request(
         BREAKFAST_OFFER_PAGE,
         headers={"User-Agent": BREAKFAST_EVENT_UA, "Accept": "text/html"},
@@ -1206,15 +1511,16 @@ def resolve_breakfast_campaign() -> str:
             s_dt = datetime.fromisoformat(str(b.get("startTime", "")).replace("Z", "+00:00"))
             e_dt = datetime.fromisoformat(str(b.get("endTime", "")).replace("Z", "+00:00"))
             if s_dt <= now_dt < e_dt:
-                day = int(b.get("day") or 0)
+                day = _safe_int(b.get("day"), 0)
                 break
         except Exception:
             continue
     if not day:
         raise RuntimeError("Outside breakfast campaign day boundaries")
     campaign = f"{prefix}{day}"
-    _breakfast_campaign_cache["campaign"] = campaign
-    _breakfast_campaign_cache["expires_at"] = time.time() + 300
+    with _CACHE_LOCK:
+        _breakfast_campaign_cache["campaign"] = campaign
+        _breakfast_campaign_cache["expires_at"] = time.time() + 300
     return campaign
 
 
@@ -1248,26 +1554,27 @@ def claim_breakfast_for_session(uid: str, mobile: str, slot: int = BREAKFAST_SLO
         headers["swuid"] = device_id
 
     pool = get_proxy_pool()
+    cookie_jar = _get_account_cookie_jar(uid, clean_m)
     with ProxyPinScope(pool, clean_m) as pinned:
         check_url = f"{BREAKFAST_NOTIFY_URL}?campaign={urllib.parse.quote(campaign)}"
         try:
             req_chk = urlrequest.Request(check_url, headers=headers, method="GET")
-            with _urlopen_with_proxy(req_chk, timeout=12, proxy_url=pinned) as r_chk:
+            with _urlopen_with_proxy(req_chk, timeout=12, proxy_url=pinned, cookie_jar=cookie_jar) as r_chk:
                 chk_json = json.loads(r_chk.read().decode("utf-8", errors="ignore") or "{}")
-            if chk_json.get("shouldNotify") is True and chk_json.get("value") == int(slot):
+            if chk_json.get("shouldNotify") is True and chk_json.get("value") == _safe_int(slot, BREAKFAST_SLOT_VALUE):
                 save_child(
                     f"offer_claims/{uid}",
                     f"{clean_m}_breakfast",
-                    {"mobile": clean_m, "offer": "breakfast", "status": "already", "slot": int(slot), "campaign": campaign, "created_at": now_ist_str()},
+                    {"mobile": clean_m, "offer": "breakfast", "status": "already", "slot": _safe_int(slot, BREAKFAST_SLOT_VALUE), "campaign": campaign, "created_at": now_ist_str()},
                 )
                 return {"mobile": clean_m, "success": True, "status": "already", "message": "Already voted"}
         except Exception:
             pass
 
-        payload = json.dumps({"campaign": campaign, "value": int(slot) or BREAKFAST_SLOT_VALUE}).encode("utf-8")
+        payload = json.dumps({"campaign": campaign, "value": _safe_int(slot, BREAKFAST_SLOT_VALUE) or BREAKFAST_SLOT_VALUE}).encode("utf-8")
         try:
             req_vote = urlrequest.Request(BREAKFAST_NOTIFY_URL, data=payload, headers=headers, method="POST")
-            with _urlopen_with_proxy(req_vote, timeout=15, proxy_url=pinned) as r_vote:
+            with _urlopen_with_proxy(req_vote, timeout=15, proxy_url=pinned, cookie_jar=cookie_jar) as r_vote:
                 vote_raw = r_vote.read().decode("utf-8", errors="ignore")
                 vote_json = json.loads(vote_raw) if vote_raw else {}
                 http_code = int(r_vote.status)
@@ -1289,7 +1596,7 @@ def claim_breakfast_for_session(uid: str, mobile: str, slot: int = BREAKFAST_SLO
     save_child(
         f"offer_claims/{uid}",
         f"{clean_m}_breakfast",
-        {"mobile": clean_m, "offer": "breakfast", "status": "claimed", "slot": int(slot), "campaign": campaign, "created_at": now_ist_str()},
+        {"mobile": clean_m, "offer": "breakfast", "status": "claimed", "slot": _safe_int(slot, BREAKFAST_SLOT_VALUE), "campaign": campaign, "created_at": now_ist_str()},
     )
     return {"mobile": clean_m, "success": True, "status": "claimed", "message": "Claimed for breakfast"}
 
@@ -1321,26 +1628,27 @@ def claim_nye_for_session(uid: str, mobile: str, slot: int = NYE_SLOT_VALUE) -> 
         headers["swuid"] = device_id
 
     pool = get_proxy_pool()
+    cookie_jar = _get_account_cookie_jar(uid, clean_m)
     with ProxyPinScope(pool, clean_m) as pinned:
         check_url = f"{NYE_NOTIFY_URL}?campaign={urllib.parse.quote(NYE_CAMPAIGN_ID)}"
         try:
             req_chk = urlrequest.Request(check_url, headers=headers, method="GET")
-            with _urlopen_with_proxy(req_chk, timeout=12, proxy_url=pinned) as r_chk:
+            with _urlopen_with_proxy(req_chk, timeout=12, proxy_url=pinned, cookie_jar=cookie_jar) as r_chk:
                 chk_json = json.loads(r_chk.read().decode("utf-8", errors="ignore") or "{}")
             if chk_json.get("shouldNotify") is True and chk_json.get("value"):
                 save_child(
                     f"offer_claims/{uid}",
                     f"{clean_m}_nye",
-                    {"mobile": clean_m, "offer": "nye", "status": "already", "slot": int(slot or NYE_SLOT_VALUE), "campaign": NYE_CAMPAIGN_ID, "created_at": now_ist_str()},
+                    {"mobile": clean_m, "offer": "nye", "status": "already", "slot": _safe_int(slot, NYE_SLOT_VALUE) or NYE_SLOT_VALUE, "campaign": NYE_CAMPAIGN_ID, "created_at": now_ist_str()},
                 )
                 return {"mobile": clean_m, "success": True, "status": "already", "message": "Already claimed"}
         except Exception:
             pass
 
-        payload = json.dumps({"campaign": NYE_CAMPAIGN_ID, "value": int(slot or NYE_SLOT_VALUE), "note": ""}).encode("utf-8")
+        payload = json.dumps({"campaign": NYE_CAMPAIGN_ID, "value": _safe_int(slot, NYE_SLOT_VALUE) or NYE_SLOT_VALUE, "note": ""}).encode("utf-8")
         try:
             req_vote = urlrequest.Request(NYE_NOTIFY_URL, data=payload, headers=headers, method="POST")
-            with _urlopen_with_proxy(req_vote, timeout=15, proxy_url=pinned) as r_vote:
+            with _urlopen_with_proxy(req_vote, timeout=15, proxy_url=pinned, cookie_jar=cookie_jar) as r_vote:
                 vote_raw = r_vote.read().decode("utf-8", errors="ignore")
                 vote_json = json.loads(vote_raw) if vote_raw else {}
                 http_code = int(r_vote.status)
@@ -1362,11 +1670,9 @@ def claim_nye_for_session(uid: str, mobile: str, slot: int = NYE_SLOT_VALUE) -> 
     save_child(
         f"offer_claims/{uid}",
         f"{clean_m}_nye",
-        {"mobile": clean_m, "offer": "nye", "status": "claimed", "slot": int(slot or NYE_SLOT_VALUE), "campaign": NYE_CAMPAIGN_ID, "created_at": now_ist_str()},
+        {"mobile": clean_m, "offer": "nye", "status": "claimed", "slot": _safe_int(slot, NYE_SLOT_VALUE) or NYE_SLOT_VALUE, "campaign": NYE_CAMPAIGN_ID, "created_at": now_ist_str()},
     )
     return {"mobile": clean_m, "success": True, "status": "claimed", "message": "Claimed NYE Party Pass"}
-
-
 
 
 # ─── WALLET, UPI, QR, ACCESS KEY & COUPON HELPERS ───
@@ -1397,20 +1703,24 @@ def set_active_upi_id(new_upi_id: str) -> str:
 def get_order_fee() -> float:
     doc = fb_ref("config/order_fee").get()
     if isinstance(doc, dict):
-        try:
-            return round(float(doc.get("fee", 0.0)), 2)
-        except (TypeError, ValueError):
-            return 0.0
-    try:
-        return round(float(doc), 2)
-    except (TypeError, ValueError):
-        return 0.0
+        return round(_safe_float(doc.get("fee", 0.0), 0.0), 2)
+    return round(_safe_float(doc, 0.0), 2)
 
 
 def set_order_fee(fee: float) -> float:
     clean = round(float(fee), 2)
     save_set("config/order_fee", {"fee": clean, "updatedAt": datetime.now(timezone.utc).isoformat()})
     return clean
+
+
+def validate_order_fee(raw_text: str) -> tuple[bool, float, str]:
+    cleaned_fee = (raw_text or "").strip().replace("₹", "").replace(",", "").strip()
+    if not re.fullmatch(r"\d+(\.\d{1,2})?", cleaned_fee):
+        return False, 0.0, "Invalid fee format. Enter a valid number (e.g. 0, 5, or 12.50)."
+    fee = round(float(cleaned_fee), 2)
+    if not math.isfinite(fee) or fee < 0 or fee > MAX_WALLET_TOPUP:
+        return False, 0.0, f"Fee must be between ₹0 and ₹{MAX_WALLET_TOPUP:g}."
+    return True, fee, ""
 
 
 def _deterministic_access_key(user_id: int) -> str:
@@ -1461,29 +1771,30 @@ def append_wallet_receipt(user_id: int, entry: dict[str, Any]) -> None:
 
 
 def credit_user_wallet(user_id: int, amount: float, source: str = "deposit", ref_id: str = "") -> tuple[float, float]:
-    uref = fb_ref(f"users/{user_id}")
-    bref = fb_ref(f"bot_users/{user_id}")
-    wref = fb_ref(f"wallets/{user_id}")
-    u = uref.get() or {}
-    w = wref.get() or {}
-    b = bref.get() or {}
-    prev_bal = round(float(w.get("balance", u.get("wallet_balance", b.get("balance", 0.0)))), 2)
-    new_bal = round(prev_bal + float(amount), 2)
-    save_update(f"users/{user_id}", {"wallet_balance": new_bal, "user_id": int(user_id)})
-    save_update(f"bot_users/{user_id}", {"user_id": int(user_id), "wallet_balance": new_bal, "balance": new_bal})
-    save_update(f"wallets/{user_id}", {"balance": new_bal, "updatedAt": datetime.now(timezone.utc).isoformat()})
-    append_wallet_receipt(
-        user_id,
-        {
-            "order_id": ref_id or f"WAL{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}{secrets.token_hex(2).upper()}",
-            "source": source,
-            "amount": round(float(amount), 2),
-            "previous_balance": prev_bal,
-            "new_balance": new_bal,
-            "created_at": now_ist_str(),
-        },
-    )
-    return prev_bal, new_bal
+    with _WALLET_LOCK:
+        uref = fb_ref(f"users/{user_id}")
+        bref = fb_ref(f"bot_users/{user_id}")
+        wref = fb_ref(f"wallets/{user_id}")
+        u = uref.get() or {}
+        w = wref.get() or {}
+        b = bref.get() or {}
+        prev_bal = round(_safe_float(w.get("balance", u.get("wallet_balance", b.get("balance", 0.0))), 0.0), 2)
+        new_bal = round(prev_bal + float(amount), 2)
+        save_update(f"users/{user_id}", {"wallet_balance": new_bal, "user_id": int(user_id)})
+        save_update(f"bot_users/{user_id}", {"user_id": int(user_id), "wallet_balance": new_bal, "balance": new_bal})
+        save_update(f"wallets/{user_id}", {"balance": new_bal, "updatedAt": datetime.now(timezone.utc).isoformat()})
+        append_wallet_receipt(
+            user_id,
+            {
+                "order_id": ref_id or f"WAL{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}{secrets.token_hex(2).upper()}",
+                "source": source,
+                "amount": round(float(amount), 2),
+                "previous_balance": prev_bal,
+                "new_balance": new_bal,
+                "created_at": now_ist_str(),
+            },
+        )
+        return prev_bal, new_bal
 
 
 def generate_upi_qr(amount: float, order_note: str = "OrderPayment", upi_id: str | None = None) -> tuple[io.BytesIO, str]:
@@ -1524,67 +1835,68 @@ def redeem_bot_promo_coupon(user_id: int, raw_code: str) -> dict[str, Any]:
     clean_code = (raw_code or "").strip().upper()
     if not clean_code or not re.fullmatch(r"[A-Z0-9_-]{3,40}", clean_code):
         return {"ok": False, "reason": "Invalid coupon code format. Please check the code and try again."}
-    cref = fb_ref(f"bot_promo_coupons/{clean_code}")
-    coupon = cref.get()
-    if not isinstance(coupon, dict):
-        return {"ok": False, "reason": "Coupon code not found or invalid."}
-    if not coupon.get("is_active", True):
-        return {"ok": False, "reason": "This coupon code is no longer active."}
-    claimed_by = coupon.get("claimed_by")
-    if not isinstance(claimed_by, dict):
-        claimed_by = {}
-    if str(user_id) in claimed_by:
-        return {"ok": False, "reason": "You have already claimed this coupon code."}
-    max_users = int(coupon.get("max_users", 0))
-    claimed_count = int(coupon.get("claimed_count", len(claimed_by)))
-    if claimed_count >= max_users:
-        save_update(f"bot_promo_coupons/{clean_code}", {"is_active": False})
-        return {"ok": False, "reason": "This coupon has reached its maximum user claim limit."}
-    amount = round(float(coupon.get("amount", 0.0)), 2)
-    now_iso = datetime.now(timezone.utc).isoformat()
-    order_id = f"CPN{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}{secrets.token_hex(2).upper()}"
-    new_claimed_count = claimed_count + 1
-    updates: dict[str, Any] = {
-        f"claimed_by/{user_id}": {"user_id": user_id, "amount": amount, "order_id": order_id, "claimed_at": now_iso},
-        "claimed_count": new_claimed_count,
-    }
-    if new_claimed_count >= max_users:
-        updates["is_active"] = False
-    save_update(f"bot_promo_coupons/{clean_code}", updates)
-    save_child(
-        "coupon_orders",
-        order_id,
-        {
+    with _COUPON_LOCK:
+        cref = fb_ref(f"bot_promo_coupons/{clean_code}")
+        coupon = cref.get()
+        if not isinstance(coupon, dict):
+            return {"ok": False, "reason": "Coupon code not found or invalid."}
+        if not coupon.get("is_active", True):
+            return {"ok": False, "reason": "This coupon code is no longer active."}
+        claimed_by = coupon.get("claimed_by")
+        if not isinstance(claimed_by, dict):
+            claimed_by = {}
+        if str(user_id) in claimed_by:
+            return {"ok": False, "reason": "You have already claimed this coupon code."}
+        max_users = _safe_int(coupon.get("max_users", 0), 0)
+        claimed_count = _safe_int(coupon.get("claimed_count", len(claimed_by)), len(claimed_by))
+        if claimed_count >= max_users:
+            save_update(f"bot_promo_coupons/{clean_code}", {"is_active": False})
+            return {"ok": False, "reason": "This coupon has reached its maximum user claim limit."}
+        amount = round(_safe_float(coupon.get("amount", 0.0), 0.0), 2)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        order_id = f"CPN{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}{secrets.token_hex(2).upper()}"
+        new_claimed_count = claimed_count + 1
+        updates: dict[str, Any] = {
+            f"claimed_by/{user_id}": {"user_id": user_id, "amount": amount, "order_id": order_id, "claimed_at": now_iso},
+            "claimed_count": new_claimed_count,
+        }
+        if new_claimed_count >= max_users:
+            updates["is_active"] = False
+        save_update(f"bot_promo_coupons/{clean_code}", updates)
+        save_child(
+            "coupon_orders",
+            order_id,
+            {
+                "order_id": order_id,
+                "user_id": int(user_id),
+                "code": clean_code,
+                "amount": amount,
+                "claimed_at": now_iso,
+                "claimed_at_ist": now_ist_str(),
+            },
+        )
+        prev_avail, new_avail = credit_user_wallet(user_id, amount, source="coupon_redeem", ref_id=order_id)
+        u = fb_ref(f"users/{user_id}").get() or {}
+        ref_bal = _safe_float(u.get("referral_earnings", 0.0), 0.0)
+        return {
+            "ok": True,
             "order_id": order_id,
-            "user_id": int(user_id),
             "code": clean_code,
             "amount": amount,
-            "claimed_at": now_iso,
-            "claimed_at_ist": now_ist_str(),
-        },
-    )
-    prev_avail, new_avail = credit_user_wallet(user_id, amount, source="coupon_redeem", ref_id=order_id)
-    u = fb_ref(f"users/{user_id}").get() or {}
-    ref_bal = float(u.get("referral_earnings", 0.0))
-    return {
-        "ok": True,
-        "order_id": order_id,
-        "code": clean_code,
-        "amount": amount,
-        "previous_available_balance": prev_avail,
-        "new_available_balance": new_avail,
-        "referral_balance": ref_bal,
-        "total_balance": round(new_avail + ref_bal, 2),
-        "remaining_claims": max(0, max_users - new_claimed_count),
-    }
+            "previous_available_balance": prev_avail,
+            "new_available_balance": new_avail,
+            "referral_balance": ref_bal,
+            "total_balance": round(new_avail + ref_bal, 2),
+            "remaining_claims": max(0, max_users - new_claimed_count),
+        }
 
 
 def get_user_stats(user_id: int) -> dict[str, Any]:
     u = fb_ref(f"users/{user_id}").get() or {}
     b = fb_ref(f"bot_users/{user_id}").get() or {}
     w = fb_ref(f"wallets/{user_id}").get() or {}
-    wallet_bal = round(float(w.get("balance", u.get("wallet_balance", b.get("balance", 0.0)))), 2)
-    ref_earn = round(float(u.get("referral_earnings", 0.0)), 2)
+    wallet_bal = round(_safe_float(w.get("balance", u.get("wallet_balance", b.get("balance", 0.0))), 0.0), 2)
+    ref_earn = round(_safe_float(u.get("referral_earnings", 0.0), 0.0), 2)
     total_bal = round(wallet_bal + ref_earn, 2)
     sessions = _get_user_sessions(str(user_id))
     if not sessions:
@@ -1592,8 +1904,8 @@ def get_user_stats(user_id: int) -> dict[str, Any]:
         sessions = extract_json_sessions_from_upload("sessions.json", str(raw_sessions).encode("utf-8"))
     return {
         "status": "Active" if b.get("verified", True) else "Pending",
-        "accounts_count": len(sessions) or int(u.get("accounts_count", b.get("accounts_count", 0))),
-        "orders_count": int(u.get("orders_count", b.get("orders_count", 0))),
+        "accounts_count": len(sessions) or _safe_int(u.get("accounts_count", b.get("accounts_count", 0)), 0),
+        "orders_count": _safe_int(u.get("orders_count", b.get("orders_count", 0)), 0),
         "wallet_balance": wallet_bal,
         "referral_earnings": ref_earn,
         "total_balance": total_bal,
@@ -1606,48 +1918,49 @@ def create_payment_session(
     user_id: int, amount: float, chat_id: int, username: str = "", purpose: str = "wallet",
     slot_id: str = "", sub_id: str = "", quantity: int = 1,
 ) -> tuple[dict[str, Any], list[str]]:
-    now_ts = int(time.time())
-    expires_ts = now_ts + PAYMENT_SESSION_TTL_SECONDS
-    txid = f"TXN{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}{secrets.token_hex(3).upper()}"
-    order_id = f"ORD{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}{secrets.token_hex(2).upper()}"
-    upi_id = get_active_upi_id()
-    deps_ref = fb_ref("wallet_deposits")
-    all_deps = deps_ref.get()
-    cancelled_txids: list[str] = []
-    cancel_updates: dict[str, Any] = {}
-    if isinstance(all_deps, dict):
-        for old_id, dep in all_deps.items():
-            if isinstance(dep, dict) and int(dep.get("user_id", 0)) == user_id and dep.get("status") == "pending":
-                cancelled_txids.append(old_id)
-                cancel_updates[f"{old_id}/status"] = "cancelled"
-    if cancel_updates:
-        deps_ref.update(cancel_updates)
-    session_data = {
-        "txid": txid,
-        "order_id": order_id,
-        "user_id": user_id,
-        "username": username or "",
-        "chat_id": chat_id,
-        "upi_id": upi_id,
-        "qr_message_id": None,
-        "admin_approval_message_id": None,
-        "last_recheck_ts": 0,
-        "purpose": purpose,
-        "slot_id": slot_id,
-        "sub_id": sub_id,
-        "quantity": int(quantity),
-        "amount": float(amount),
-        "utr": "",
-        "attempts": 0,
-        "status": "pending",
-        "created_at": now_ts,
-        "created_at_str": now_ist_str(),
-        "expires_at": expires_ts,
-        "submitted_at": "",
-        "verified_at": "",
-    }
-    save_child("wallet_deposits", txid, session_data)
-    return session_data, cancelled_txids
+    with _DEPOSIT_LOCK:
+        now_ts = int(time.time())
+        expires_ts = now_ts + PAYMENT_SESSION_TTL_SECONDS
+        txid = f"TXN{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}{secrets.token_hex(3).upper()}"
+        order_id = f"ORD{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}{secrets.token_hex(2).upper()}"
+        upi_id = get_active_upi_id()
+        deps_ref = fb_ref("wallet_deposits")
+        all_deps = deps_ref.get()
+        cancelled_txids: list[str] = []
+        cancel_updates: dict[str, Any] = {}
+        if isinstance(all_deps, dict):
+            for old_id, dep in all_deps.items():
+                if isinstance(dep, dict) and _safe_int(dep.get("user_id", 0), 0) == user_id and dep.get("status") == "pending":
+                    cancelled_txids.append(old_id)
+                    cancel_updates[f"{old_id}/status"] = "cancelled"
+        if cancel_updates:
+            deps_ref.update(cancel_updates)
+        session_data = {
+            "txid": txid,
+            "order_id": order_id,
+            "user_id": user_id,
+            "username": username or "",
+            "chat_id": chat_id,
+            "upi_id": upi_id,
+            "qr_message_id": None,
+            "admin_approval_message_id": None,
+            "last_recheck_ts": 0,
+            "purpose": purpose,
+            "slot_id": slot_id,
+            "sub_id": sub_id,
+            "quantity": int(quantity),
+            "amount": float(amount),
+            "utr": "",
+            "attempts": 0,
+            "status": "pending",
+            "created_at": now_ts,
+            "created_at_str": now_ist_str(),
+            "expires_at": expires_ts,
+            "submitted_at": "",
+            "verified_at": "",
+        }
+        save_child("wallet_deposits", txid, session_data)
+        return session_data, cancelled_txids
 
 
 def validate_custom_wallet_amount(raw_text: str) -> tuple[bool, float, str]:
@@ -1666,7 +1979,7 @@ def format_admin_deposit_card(dep: dict[str, Any], status_banner: str = "PENDING
     uname_disp = f"@{html.escape(uname)}" if uname != "N/A" else "N/A"
     txid = html.escape(str(dep.get("txid", "")))
     order_id = html.escape(str(dep.get("order_id", "")))
-    amt = float(dep.get("amount", 0.0))
+    amt = _safe_float(dep.get("amount", 0.0), 0.0)
     upi_id = html.escape(str(dep.get("upi_id", "")))
     utr = html.escape(str(dep.get("utr", "-")))
     created = html.escape(str(dep.get("created_at_str", "")))
@@ -1815,16 +2128,17 @@ async def send_upi_qr(update: Update, context: ContextTypes.DEFAULT_TYPE, amount
     chat = update.effective_chat
     if not user or not chat:
         return
-    session, _ = create_payment_session(
-        user_id=user.id,
-        amount=amount,
-        chat_id=chat.id,
-        username=user.username or "",
-        purpose="wallet",
+    session, _ = await asyncio.to_thread(
+        create_payment_session,
+        user.id,
+        amount,
+        chat.id,
+        user.username or "",
+        "wallet",
     )
     txid = session["txid"]
     upi_id = session["upi_id"]
-    qr_bio, upi_url = generate_upi_qr(amount, order_note=txid, upi_id=upi_id)
+    qr_bio, upi_url = await asyncio.to_thread(generate_upi_qr, amount, txid, upi_id)
     context.user_data["awaiting_utr_txid"] = txid
     caption = (
         "🧾 <b>Wallet Top-Up QR</b>\n\n"
@@ -1840,7 +2154,7 @@ async def send_upi_qr(update: Update, context: ContextTypes.DEFAULT_TYPE, amount
         except TelegramError:
             pass
     sent_msg = await context.bot.send_photo(chat_id=chat.id, photo=qr_bio, caption=caption, parse_mode="HTML")
-    save_update(f"wallet_deposits/{txid}", {"qr_message_id": sent_msg.message_id})
+    await asyncio.to_thread(save_update, f"wallet_deposits/{txid}", {"qr_message_id": sent_msg.message_id})
 
 
 # ─── COMMANDS & HANDLERS ───
@@ -1858,11 +2172,12 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             parse_mode="HTML",
         )
         return
-    key = get_or_create_user_access_key(user.id)
-    save_update(f"bot_users/{user.id}", {"user_id": user.id, "username": user.username or "", "verified": True, "access_key": key})
-    save_update(f"users/{user.id}", {"user_id": user.id, "username": user.username or "", "access_key": key})
+    key = await asyncio.to_thread(get_or_create_user_access_key, user.id)
+    await asyncio.to_thread(save_update, f"bot_users/{user.id}", {"user_id": user.id, "username": user.username or "", "verified": True, "access_key": key})
+    await asyncio.to_thread(save_update, f"users/{user.id}", {"user_id": user.id, "username": user.username or "", "access_key": key})
+    welcome_text = await asyncio.to_thread(format_welcome_message, user.id)
     await update.message.reply_text(
-        format_welcome_message(user.id),
+        welcome_text,
         reply_markup=build_main_menu_keyboard(),
         parse_mode="HTML",
     )
@@ -1875,7 +2190,7 @@ async def key_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     if not user:
         return
-    access_key = get_or_create_user_access_key(user.id)
+    access_key = await asyncio.to_thread(get_or_create_user_access_key, user.id)
     await update.message.reply_text(
         "🔑 <b>Here Is Your Access Key</b>\n\n"
         f"🛡 <code>{html.escape(access_key)}</code>\n\n"
@@ -1891,11 +2206,73 @@ async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     if not user or user.id != ADMIN_CHAT_ID:
         return
+    admin_text = await asyncio.to_thread(format_admin_menu_text)
     await update.message.reply_text(
-        format_admin_menu_text(),
+        admin_text,
         reply_markup=build_admin_keyboard(),
         parse_mode="HTML",
     )
+
+
+def _process_deposit_decision(action: str, txid: str, admin_uid: int) -> Dict[str, Any]:
+    with _DEPOSIT_LOCK:
+        dep_ref = fb_ref(f"wallet_deposits/{txid}")
+        dep = dep_ref.get()
+        if not isinstance(dep, dict):
+            return {"ok": False, "alert": "Deposit record not found."}
+        cur_status = str(dep.get("status", "")).lower()
+        if cur_status in ("approved", "rejected"):
+            return {"ok": False, "alert": f"Already {cur_status}."}
+        if cur_status != "utr_submitted":
+            return {"ok": False, "alert": f"Cannot process deposit in '{cur_status}' status."}
+
+        target_uid = _safe_int(dep.get("user_id", 0), 0)
+        target_chat = _safe_int(dep.get("chat_id") or target_uid, target_uid)
+        amount = round(_safe_float(dep.get("amount", 0.0), 0.0), 2)
+        utr = str(dep.get("utr", "")).strip()
+        processed_str = now_ist_str()
+
+        if action == "dep_approve":
+            if utr:
+                used_entry = fb_ref(f"used_utrs/{utr}").get()
+                if isinstance(used_entry, dict) and used_entry.get("txid") not in (None, txid):
+                    return {"ok": False, "alert": "This UTR was already approved for another transaction!"}
+                save_set(
+                    f"used_utrs/{utr}",
+                    {
+                        "utr": utr,
+                        "txid": txid,
+                        "user_id": target_uid,
+                        "amount": amount,
+                        "approved_at": processed_str,
+                    },
+                )
+            prev_bal, new_bal = credit_user_wallet(target_uid, amount, source="deposit", ref_id=txid)
+            dep["status"] = "approved"
+            dep["verified_at"] = processed_str
+            save_update(f"wallet_deposits/{txid}", {"status": "approved", "verified_at": processed_str, "approved_by": admin_uid})
+            return {
+                "ok": True,
+                "action": "approved",
+                "dep": dep,
+                "target_chat": target_chat,
+                "amount": amount,
+                "utr": utr,
+                "prev_bal": prev_bal,
+                "new_bal": new_bal,
+            }
+
+        dep["status"] = "rejected"
+        dep["verified_at"] = processed_str
+        save_update(f"wallet_deposits/{txid}", {"status": "rejected", "verified_at": processed_str, "rejected_by": admin_uid})
+        return {
+            "ok": True,
+            "action": "rejected",
+            "dep": dep,
+            "target_chat": target_chat,
+            "amount": amount,
+            "utr": utr,
+        }
 
 
 async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1911,13 +2288,14 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await query.answer("Please join all required channels and groups first.", show_alert=True)
             return
         clear_pending_states(context)
-        key = get_or_create_user_access_key(user.id)
-        save_update(f"bot_users/{user.id}", {"user_id": user.id, "username": user.username or "", "verified": True, "access_key": key})
-        save_update(f"users/{user.id}", {"user_id": user.id, "username": user.username or "", "access_key": key})
+        key = await asyncio.to_thread(get_or_create_user_access_key, user.id)
+        await asyncio.to_thread(save_update, f"bot_users/{user.id}", {"user_id": user.id, "username": user.username or "", "verified": True, "access_key": key})
+        await asyncio.to_thread(save_update, f"users/{user.id}", {"user_id": user.id, "username": user.username or "", "access_key": key})
+        welcome_text = await asyncio.to_thread(format_welcome_message, user.id)
         await query.answer("Verification successful!")
         await context.bot.send_message(
             chat_id=query.message.chat.id,
-            text=format_welcome_message(user.id),
+            text=welcome_text,
             reply_markup=build_main_menu_keyboard(),
             parse_mode="HTML",
         )
@@ -1925,8 +2303,9 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     if data == "back_to_home":
         clear_pending_states(context)
+        welcome_text = await asyncio.to_thread(format_welcome_message, user.id)
         await query.answer()
-        await query.edit_message_text(format_welcome_message(user.id), parse_mode="HTML")
+        await query.edit_message_text(welcome_text, parse_mode="HTML")
         return
 
     if data == "wallet_claim_coupon":
@@ -1942,7 +2321,10 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     if data.startswith("wallet_amt:"):
         clear_pending_states(context)
-        amt = float(data.split(":", 1)[1])
+        amt = _safe_float(data.split(":", 1)[1], 0.0)
+        if amt < MIN_WALLET_TOPUP or amt > MAX_WALLET_TOPUP:
+            await query.answer("Invalid amount.", show_alert=True)
+            return
         await query.answer()
         await send_upi_qr(update, context, amt)
         return
@@ -1964,42 +2346,19 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     if data.startswith("dep_approve:") or data.startswith("dep_reject:"):
         action, txid = data.split(":", 1)
-        dep_ref = fb_ref(f"wallet_deposits/{txid}")
-        dep = dep_ref.get()
-        if not isinstance(dep, dict):
-            await query.answer("Deposit record not found.", show_alert=True)
-            return
-        cur_status = str(dep.get("status", "")).lower()
-        if cur_status in ("approved", "rejected"):
-            await query.answer(f"Already {cur_status}.", show_alert=True)
+        res = await asyncio.to_thread(_process_deposit_decision, action, txid, user.id)
+        if not res.get("ok"):
+            await query.answer(str(res.get("alert", "Action failed.")), show_alert=True)
             return
 
-        target_uid = int(dep.get("user_id", 0))
-        target_chat = int(dep.get("chat_id") or target_uid)
-        amount = round(float(dep.get("amount", 0.0)), 2)
-        utr = str(dep.get("utr", "")).strip()
-        processed_str = now_ist_str()
+        dep = res["dep"]
+        target_chat = int(res["target_chat"])
+        amount = float(res["amount"])
+        utr = str(res["utr"])
 
-        if action == "dep_approve":
-            if utr:
-                used_entry = fb_ref(f"used_utrs/{utr}").get()
-                if isinstance(used_entry, dict) and used_entry.get("txid") not in (None, txid):
-                    await query.answer("This UTR was already approved for another transaction!", show_alert=True)
-                    return
-                save_set(
-                    f"used_utrs/{utr}",
-                    {
-                        "utr": utr,
-                        "txid": txid,
-                        "user_id": target_uid,
-                        "amount": amount,
-                        "approved_at": processed_str,
-                    },
-                )
-            prev_bal, new_bal = credit_user_wallet(target_uid, amount, source="deposit", ref_id=txid)
-            dep["status"] = "approved"
-            dep["verified_at"] = processed_str
-            save_update(f"wallet_deposits/{txid}", {"status": "approved", "verified_at": processed_str, "approved_by": user.id})
+        if res["action"] == "approved":
+            prev_bal = float(res["prev_bal"])
+            new_bal = float(res["new_bal"])
             await query.answer("Deposit approved & balance credited!")
             try:
                 await query.edit_message_text(
@@ -2022,9 +2381,6 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             )
             return
 
-        dep["status"] = "rejected"
-        dep["verified_at"] = processed_str
-        save_update(f"wallet_deposits/{txid}", {"status": "rejected", "verified_at": processed_str, "rejected_by": user.id})
         await query.answer("Deposit rejected.")
         try:
             await query.edit_message_text(
@@ -2049,24 +2405,26 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     clear_pending_states(context)
     if data == "admin_back":
         await query.answer()
+        admin_text = await asyncio.to_thread(format_admin_menu_text)
         try:
             await query.edit_message_text(
-                format_admin_menu_text(),
+                admin_text,
                 reply_markup=build_admin_keyboard(),
                 parse_mode="HTML",
             )
         except TelegramError:
             await query.message.reply_text(
-                format_admin_menu_text(),
+                admin_text,
                 reply_markup=build_admin_keyboard(),
                 parse_mode="HTML",
             )
     elif data == "admin_change_upi":
         context.user_data["admin_state"] = "change_upi"
+        cur_upi = await asyncio.to_thread(get_active_upi_id)
         await query.answer()
         await query.message.reply_text(
             "🏦 <b>Change Wallet Top-Up UPI ID</b>\n\n"
-            f"📌 <b>Current UPI ID:</b> <code>{html.escape(get_active_upi_id())}</code>\n\n"
+            f"📌 <b>Current UPI ID:</b> <code>{html.escape(cur_upi)}</code>\n\n"
             "✍️ Send the new UPI ID (e.g. <code>yourname@okaxis</code> or <code>merchant@ybl</code>).\n"
             "<i>Note: This applies strictly to wallet balance top-ups inside the bot. Swiggy order QRs inside the Mini App come directly from Swiggy.</i>",
             reply_markup=InlineKeyboardMarkup(
@@ -2076,15 +2434,16 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
     elif data == "admin_proxy_menu":
         await query.answer()
+        proxy_text = await asyncio.to_thread(format_proxy_menu_text)
         try:
             await query.edit_message_text(
-                format_proxy_menu_text(),
+                proxy_text,
                 reply_markup=build_proxy_menu_keyboard(),
                 parse_mode="HTML",
             )
         except TelegramError:
             await query.message.reply_text(
-                format_proxy_menu_text(),
+                proxy_text,
                 reply_markup=build_proxy_menu_keyboard(),
                 parse_mode="HTML",
             )
@@ -2106,7 +2465,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
     elif data == "admin_proxy_remove":
         context.user_data["admin_state"] = "proxy_remove"
-        pool = get_proxy_pool()
+        pool = await asyncio.to_thread(get_proxy_pool)
         listing = "\n".join(f"{i + 1}. <code>{html.escape(p)}</code>" for i, p in enumerate(pool)) or "<i>Empty</i>"
         await query.answer()
         await query.message.reply_text(
@@ -2130,7 +2489,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             parse_mode="HTML",
         )
     elif data == "admin_user_list":
-        uids = list_all_user_ids()
+        uids = await asyncio.to_thread(list_all_user_ids)
         await query.answer()
         preview = "\n".join(f"👤 <code>{html.escape(u)}</code>" for u in uids[:100]) or "No users found."
         await query.message.reply_text(
@@ -2155,6 +2514,44 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
 
 
+def _process_bulk_sessions(uid_str: str, filename: str, raw_bytes: bytes) -> Dict[str, Any]:
+    extracted = extract_json_sessions_from_upload(filename, raw_bytes)
+    logged_in = 0
+    failed = 0
+    expired = 0
+    fresh_count = 0
+    used_count = 0
+
+    for entry in extracted:
+        mob = re.sub(r"\D", "", str(entry.get("mobile") or entry.get("phone") or ""))[-10:]
+        if not mob:
+            failed += 1
+            continue
+        with _get_account_lock(uid_str, mob):
+            rec = canonical_session_record(uid_str, mob, entry, login_mode="json")
+            st, checked_rec = check_swiggy_session_and_orders(mob, rec, cookie_jar=_get_account_cookie_jar(uid_str, mob))
+            if st == "expired":
+                expired += 1
+                continue
+            if st == "used":
+                used_count += 1
+            elif st == "fresh":
+                fresh_count += 1
+            save_child(f"sessions/{uid_str}", mob, checked_rec)
+            logged_in += 1
+
+    merged_list = sync_sessions_json_blob(uid_str)
+    return {
+        "found": len(extracted),
+        "logged_in": logged_in,
+        "failed": failed,
+        "expired": expired,
+        "fresh_count": fresh_count,
+        "used_count": used_count,
+        "total": len(merged_list),
+    }
+
+
 async def handle_bulk_upload(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.effective_chat or update.effective_chat.type != "private" or not update.message:
         return
@@ -2176,51 +2573,33 @@ async def handle_bulk_upload(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     tg_file = await doc.get_file()
     raw_bytes = bytes(await tg_file.download_as_bytearray())
-    extracted = extract_json_sessions_from_upload(doc.file_name or "upload.txt", raw_bytes)
-
     user = update.effective_user
     uid_str = str(user.id)
-    logged_in = 0
-    failed = 0
-    expired = 0
-    fresh_count = 0
-    used_count = 0
 
-    for entry in extracted:
-        mob = re.sub(r"\D", "", str(entry.get("mobile") or entry.get("phone") or ""))[-10:]
-        if not mob:
-            failed += 1
-            continue
-        rec = canonical_session_record(uid_str, mob, entry, login_mode="json")
-        st, checked_rec = check_swiggy_session_and_orders(mob, rec)
-        if st == "expired":
-            expired += 1
-            continue
-        if st == "used":
-            used_count += 1
-        elif st == "fresh":
-            fresh_count += 1
-        save_child(f"sessions/{uid_str}", mob, checked_rec)
-        logged_in += 1
+    try:
+        summary = await asyncio.to_thread(_process_bulk_sessions, uid_str, doc.file_name or "upload.txt", raw_bytes)
+    except ValueError as e:
+        clear_pending_states(context)
+        await status_msg.edit_text(f"❌ <b>Upload Rejected</b>\n\n{html.escape(str(e))}", parse_mode="HTML")
+        return
 
-    merged_list = sync_sessions_json_blob(uid_str)
     clear_pending_states(context)
     try:
         await status_msg.edit_text(
             "✅ <b>Bulk Login Completed</b>\n\n"
-            f"📥 <b>Found in File:</b> <b>{len(extracted)}</b>\n"
-            f"🟢 <b>Logged In:</b> <b>{logged_in}</b> (Fresh: {fresh_count} | Used: {used_count})\n"
-            f"⌛ <b>Expired Sessions:</b> <b>{expired}</b>\n"
-            f"❌ <b>Failed / Invalid:</b> <b>{failed}</b>\n"
-            f"👤 <b>Total Saved Accounts:</b> <b>{len(merged_list)}</b>\n\n"
+            f"📥 <b>Found in File:</b> <b>{summary['found']}</b>\n"
+            f"🟢 <b>Logged In:</b> <b>{summary['logged_in']}</b> (Fresh: {summary['fresh_count']} | Used: {summary['used_count']})\n"
+            f"⌛ <b>Expired Sessions:</b> <b>{summary['expired']}</b>\n"
+            f"❌ <b>Failed / Invalid:</b> <b>{summary['failed']}</b>\n"
+            f"👤 <b>Total Saved Accounts:</b> <b>{summary['total']}</b>\n\n"
             "Open the Mini Web and refresh to see all accounts.",
             parse_mode="HTML",
         )
     except TelegramError:
         await update.message.reply_text(
             "✅ <b>Bulk Login Completed</b>\n\n"
-            f"🟢 <b>Logged In:</b> <b>{logged_in}</b> | ⌛ <b>Expired:</b> <b>{expired}</b> | ❌ <b>Failed:</b> <b>{failed}</b>\n"
-            f"👤 <b>Total Saved Accounts:</b> <b>{len(merged_list)}</b>",
+            f"🟢 <b>Logged In:</b> <b>{summary['logged_in']}</b> | ⌛ <b>Expired:</b> <b>{summary['expired']}</b> | ❌ <b>Failed:</b> <b>{summary['failed']}</b>\n"
+            f"👤 <b>Total Saved Accounts:</b> <b>{summary['total']}</b>",
             parse_mode="HTML",
         )
 
@@ -2243,8 +2622,8 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 parse_mode="HTML",
             )
         elif raw_text == MENU_TEXT_WALLET:
-            stats = get_user_stats(user.id)
-            receipts = fb_ref(f"wallet_receipts/{user.id}").get()
+            stats = await asyncio.to_thread(get_user_stats, user.id)
+            receipts = await asyncio.to_thread(lambda: fb_ref(f"wallet_receipts/{user.id}").get())
             rec_count = len(receipts) if isinstance(receipts, dict) else 0
             msg = format_wallet_message(stats) + f"\n\n🧾 <b>Wallet Receipts:</b> <b>{rec_count}</b>"
             await update.message.reply_text(
@@ -2270,7 +2649,7 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 parse_mode="HTML",
             )
         elif raw_text == MENU_TEXT_BULK_EXPORT:
-            sessions = _get_user_sessions(str(user.id))
+            sessions = await asyncio.to_thread(_get_user_sessions, str(user.id))
             if not sessions:
                 await update.message.reply_text(
                     "⚠️ <b>No saved accounts found to export.</b>",
@@ -2310,7 +2689,7 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                     parse_mode="HTML",
                 )
                 return
-            updated_upi = set_active_upi_id(raw_text)
+            updated_upi = await asyncio.to_thread(set_active_upi_id, raw_text)
             clear_pending_states(context)
             await update.message.reply_text(
                 "✅ <b>Wallet Top-Up UPI ID Updated</b>\n\n"
@@ -2323,8 +2702,8 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
         if st == "proxy_add":
             lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
-            current = get_proxy_pool()
-            updated = save_proxy_pool(current + lines)
+            current = await asyncio.to_thread(get_proxy_pool, True)
+            updated = await asyncio.to_thread(save_proxy_pool, current + lines)
             clear_pending_states(context)
             await update.message.reply_text(
                 "✅ <b>Proxies Saved Successfully</b>\n\n"
@@ -2335,7 +2714,7 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             return
 
         if st == "proxy_remove":
-            current = get_proxy_pool()
+            current = await asyncio.to_thread(get_proxy_pool, True)
             if raw_text.upper() == "ALL":
                 next_pool: List[str] = []
             elif raw_text.isdigit():
@@ -2344,7 +2723,7 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             else:
                 norm_target = _normalize_proxy(raw_text)
                 next_pool = [p for p in current if p != norm_target and p != raw_text]
-            updated = save_proxy_pool(next_pool)
+            updated = await asyncio.to_thread(save_proxy_pool, next_pool)
             clear_pending_states(context)
             await update.message.reply_text(
                 "🗑️ <b>Proxy List Updated</b>\n\n"
@@ -2356,7 +2735,7 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
         if st == "broadcast_msg":
             clear_pending_states(context)
-            uids = list_all_user_ids()
+            uids = await asyncio.to_thread(list_all_user_ids)
             sent = 0
             for uid in uids:
                 try:
@@ -2373,12 +2752,11 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             return
 
         if st == "change_fee":
-            ok, amount, err = validate_custom_wallet_amount(raw_text)
-            if not ok and raw_text not in ("0", "0.0", "0.00"):
+            ok, fee, err = validate_order_fee(raw_text)
+            if not ok:
                 await update.message.reply_text(f"❌ <b>Invalid Fee:</b> {html.escape(err)}", parse_mode="HTML")
                 return
-            fee = 0.0 if raw_text in ("0", "0.0", "0.00") else amount
-            set_order_fee(fee)
+            await asyncio.to_thread(set_order_fee, fee)
             clear_pending_states(context)
             await update.message.reply_text(
                 "✅ <b>Order Fee Updated</b>\n\n"
@@ -2411,7 +2789,7 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 return
             amount = float(context.user_data.pop("coupon_draft_amount", 0.0))
             clear_pending_states(context)
-            coupon = create_bot_promo_coupon(amount=amount, max_users=int(raw_text))
+            coupon = await asyncio.to_thread(create_bot_promo_coupon, amount, int(raw_text))
             await update.message.reply_text(
                 "🎉 <b>Bot Coupon Created</b>\n\n"
                 f"🎟️ <b>Code:</b> <code>{html.escape(coupon['code'])}</code>\n\n"
@@ -2423,8 +2801,7 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     if context.user_data.get("awaiting_utr_txid"):
         txid = str(context.user_data["awaiting_utr_txid"])
-        dep_ref = fb_ref(f"wallet_deposits/{txid}")
-        dep = dep_ref.get()
+        dep = await asyncio.to_thread(lambda: fb_ref(f"wallet_deposits/{txid}").get())
         if not isinstance(dep, dict) or dep.get("status") not in ("pending",):
             context.user_data.pop("awaiting_utr_txid", None)
             await update.message.reply_text(
@@ -2434,8 +2811,8 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             return
 
         now_ts = int(time.time())
-        if now_ts > int(dep.get("expires_at", 0)):
-            save_update(f"wallet_deposits/{txid}", {"status": "expired"})
+        if now_ts > _safe_int(dep.get("expires_at", 0), 0):
+            await asyncio.to_thread(save_update, f"wallet_deposits/{txid}", {"status": "expired"})
             context.user_data.pop("awaiting_utr_txid", None)
             await update.message.reply_text(
                 "⌛ <b>Payment Session Expired</b>\n\nPlease create a new top-up QR from <b>💰 Wallet</b>.",
@@ -2443,7 +2820,7 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             )
             return
 
-        last_ts = int(dep.get("last_recheck_ts", 0))
+        last_ts = _safe_int(dep.get("last_recheck_ts", 0), 0)
         if now_ts - last_ts < UTR_RECHECK_COOLDOWN_SECONDS:
             wait_s = UTR_RECHECK_COOLDOWN_SECONDS - (now_ts - last_ts)
             await update.message.reply_text(
@@ -2452,12 +2829,12 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             )
             return
 
-        attempts = int(dep.get("attempts", 0)) + 1
-        save_update(f"wallet_deposits/{txid}", {"attempts": attempts, "last_recheck_ts": now_ts})
+        attempts = _safe_int(dep.get("attempts", 0), 0) + 1
+        await asyncio.to_thread(save_update, f"wallet_deposits/{txid}", {"attempts": attempts, "last_recheck_ts": now_ts})
 
         if not UTR_RE.fullmatch(raw_text):
             if attempts >= MAX_UTR_ATTEMPTS:
-                save_update(f"wallet_deposits/{txid}", {"status": "failed"})
+                await asyncio.to_thread(save_update, f"wallet_deposits/{txid}", {"status": "failed"})
                 context.user_data.pop("awaiting_utr_txid", None)
                 await update.message.reply_text(
                     "❌ <b>Maximum Attempts Reached</b>\n\nThis session has been closed. Please start a new top-up from <b>💰 Wallet</b>.",
@@ -2470,28 +2847,34 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 )
             return
 
-        if isinstance(fb_ref(f"used_utrs/{raw_text}").get(), dict):
+        used_utr = await asyncio.to_thread(lambda: fb_ref(f"used_utrs/{raw_text}").get())
+        if isinstance(used_utr, dict):
             if attempts >= MAX_UTR_ATTEMPTS:
-                save_update(f"wallet_deposits/{txid}", {"status": "failed"})
+                await asyncio.to_thread(save_update, f"wallet_deposits/{txid}", {"status": "failed"})
                 context.user_data.pop("awaiting_utr_txid", None)
-            await update.message.reply_text(
-                "⚠️ <b>Duplicate UTR Detected</b>\n\nThis UTR has already been used. Please enter a unique 12-digit UTR.",
-                parse_mode="HTML",
-            )
+                await update.message.reply_text(
+                    "⚠️ <b>Duplicate UTR — Maximum Attempts Reached</b>\n\nThis session has been closed. Please start a new top-up from <b>💰 Wallet</b>.",
+                    parse_mode="HTML",
+                )
+            else:
+                await update.message.reply_text(
+                    f"⚠️ <b>Duplicate UTR Detected</b>\n\nThis UTR has already been used. Please enter a unique 12-digit UTR. (Attempt {attempts}/{MAX_UTR_ATTEMPTS})",
+                    parse_mode="HTML",
+                )
             return
 
         submitted_str = now_ist_str()
         dep["utr"] = raw_text
         dep["status"] = "utr_submitted"
         dep["submitted_at"] = submitted_str
-        save_update(f"wallet_deposits/{txid}", {"utr": raw_text, "status": "utr_submitted", "submitted_at": submitted_str})
+        await asyncio.to_thread(save_update, f"wallet_deposits/{txid}", {"utr": raw_text, "status": "utr_submitted", "submitted_at": submitted_str})
         context.user_data.pop("awaiting_utr_txid", None)
 
         await update.message.reply_text(
             "⏳ <b>UTR Submitted for Verification</b>\n\n"
             f"🔖 <b>Txn ID:</b> <code>{html.escape(txid)}</code>\n"
             f"🧾 <b>UTR:</b> <code>{html.escape(raw_text)}</code>\n"
-            f"💰 <b>Amount:</b> <b>₹{float(dep.get('amount', 0.0)):.2f}</b>\n\n"
+            f"💰 <b>Amount:</b> <b>₹{_safe_float(dep.get('amount', 0.0), 0.0):.2f}</b>\n\n"
             "You will be notified as soon as the admin approves your deposit.",
             parse_mode="HTML",
         )
@@ -2507,11 +2890,11 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 ]
             ]),
         )
-        save_update(f"wallet_deposits/{txid}", {"admin_approval_message_id": admin_msg.message_id})
+        await asyncio.to_thread(save_update, f"wallet_deposits/{txid}", {"admin_approval_message_id": admin_msg.message_id})
         return
 
     if context.user_data.get("awaiting_promo_coupon"):
-        res = redeem_bot_promo_coupon(user.id, raw_text)
+        res = await asyncio.to_thread(redeem_bot_promo_coupon, user.id, raw_text)
         if not res.get("ok"):
             await update.message.reply_text(
                 f"❌ <b>Claim Failed</b>\n\n{html.escape(str(res.get('reason', '')))}",
@@ -2540,14 +2923,43 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 
 # ─── MINI WEB HTTP SERVER (ALL APIS INTEGRATED INTO bot.py) ───
+_BLOCKED_STATIC_EXTS = (".py", ".pyc", ".env", ".pem", ".key", ".crt", ".sqlite", ".db", ".log")
+
+
+def _verify_telegram_init_data(init_data: str, bot_token: str) -> Optional[Dict[str, Any]]:
+    if not init_data or not bot_token:
+        return None
+    try:
+        parsed_pairs = urllib.parse.parse_qsl(init_data, keep_blank_values=True)
+    except Exception:
+        return None
+    data_map = dict(parsed_pairs)
+    received_hash = data_map.pop("hash", "")
+    if not received_hash:
+        return None
+    data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(data_map.items()))
+    secret_key = hmac.new(b"WebAppData", bot_token.encode("utf-8"), hashlib.sha256).digest()
+    calculated_hash = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(calculated_hash, received_hash):
+        return None
+    user_raw = data_map.get("user")
+    if not user_raw:
+        return None
+    try:
+        user_obj = json.loads(user_raw)
+        return user_obj if isinstance(user_obj, dict) and user_obj.get("id") else None
+    except Exception:
+        return None
+
+
 def _resolve_uid_from_key(raw_key: str) -> str:
     k = (raw_key or "").strip().upper()
     if not k:
-        return "guest"
+        return ""
     acc = fb_ref(f"access_keys/{k}").get()
-    if isinstance(acc, dict) and acc.get("telegramUserId"):
+    if isinstance(acc, dict) and acc.get("active", True) is not False and acc.get("telegramUserId"):
         return str(acc["telegramUserId"])
-    return k
+    return ""
 
 
 def _get_user_sessions(uid: str) -> List[Dict[str, Any]]:
@@ -2578,8 +2990,30 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def _require_uid(self) -> Optional[str]:
+        uid = _resolve_uid_from_key(self.headers.get("X-User-Key", ""))
+        if not uid:
+            self._send_json(401, {"success": False, "error": "Unauthorized or invalid access key."})
+            return None
+        return uid
+
+    def _is_safe_static_path(self, url_path: str) -> bool:
+        decoded = urllib.parse.unquote(url_path or "")
+        if ".." in decoded or "\\" in decoded:
+            return False
+        parts = [seg for seg in decoded.split("/") if seg]
+        if any(seg.startswith(".") for seg in parts):
+            return False
+        low = decoded.lower()
+        if low.endswith(_BLOCKED_STATIC_EXTS):
+            return False
+        # Do not expose credential/config JSON files in BASE_DIR.
+        if low.endswith(".json") and os.path.basename(low) not in ("manifest.json",):
+            return False
+        return True
+
     def _read_json_body(self) -> Dict[str, Any]:
-        length = int(self.headers.get("Content-Length", "0") or "0")
+        length = _safe_int(self.headers.get("Content-Length", "0"), 0)
         if length <= 0:
             return {}
         raw = self.rfile.read(length).decode("utf-8", errors="ignore")
@@ -2629,10 +3063,11 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
             self._send_json(200, {"success": True, "maintenance": flag})
             return
 
-        uid = _resolve_uid_from_key(self.headers.get("X-User-Key", ""))
-
         if p == "/api/pay/qr":
             u = (qs.get("u") or ["upi://pay"])[0]
+            if len(u) > MAX_QR_TEXT_LEN:
+                self._send_json(400, {"error": "QR payload too long."})
+                return
             qr = qrcode.QRCode(version=1, box_size=8, border=2)
             qr.add_data(u)
             qr.make(fit=True)
@@ -2649,22 +3084,43 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
 
         if p == "/api/pay/upi":
             u = (qs.get("u") or [""])[0]
-            pkg = (qs.get("pkg") or [""])[0]
+            pkg = (qs.get("pkg") or [""])[0].strip()
             if not u.startswith("upi://"):
                 self._send_json(400, {"error": "Invalid UPI URL"})
                 return
+            if pkg and not UPI_PKG_RE.fullmatch(pkg):
+                self._send_json(400, {"error": "Invalid package name"})
+                return
             intent = f"intent://{u[len('upi://'):]}#Intent;scheme=upi;{f'package={pkg};' if pkg else ''}end"
+            safe_intent_js = json.dumps(intent).replace("<", "\\u003c").replace(">", "\\u003e")
             body = (
                 f'<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">'
                 f'<title>Pay via UPI</title></head><body style="font-family:sans-serif;text-align:center;padding:32px">'
                 f'<h3>Opening UPI App...</h3><p><a href="{html.escape(u)}">Tap here if not opened</a></p>'
-                f'<script>location.href={json.dumps(intent)};</script></body></html>'
+                f'<script>location.href={safe_intent_js};</script></body></html>'
             ).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+            return
+
+        if p.startswith("/api/auth/validate_key/"):
+            key = p.rsplit("/", 1)[-1].upper()
+            doc = fb_ref(f"access_keys/{key}").get()
+            valid = isinstance(doc, dict) and doc.get("active", True) is not False
+            self._send_json(200, {"valid": valid, "access_key": key if valid else ""})
+            return
+
+        if not p.startswith("/api/"):
+            if not self._is_safe_static_path(p):
+                self._send_json(403, {"error": "Forbidden"})
+                return
+            return super().do_GET()
+
+        uid = self._require_uid()
+        if not uid:
             return
 
         if p == "/api/sessions":
@@ -2680,13 +3136,6 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
                 self._send_json(200, {"success": False, "expired": True})
                 return
             self._send_json(200, {"success": True, "expired": False, "profile": {**sess, "mobile": mob}, "device": build_device_profile(mob)})
-            return
-
-        if p.startswith("/api/auth/validate_key/"):
-            key = p.rsplit("/", 1)[-1].upper()
-            doc = fb_ref(f"access_keys/{key}").get()
-            valid = isinstance(doc, dict) and doc.get("active", True) is not False
-            self._send_json(200, {"valid": valid, "access_key": key if valid else ""})
             return
 
         if p == "/api/me":
@@ -2712,7 +3161,8 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
             return
 
         if p.endswith("/delete/status") and p.startswith("/api/accounts/"):
-            mob = re.sub(r"\D", "", p.split("/")[3])[-10:]
+            parts = p.strip("/").split("/")
+            mob = re.sub(r"\D", "", parts[2] if len(parts) >= 3 else "")[-10:]
             job = fb_ref(f"delete_jobs/{uid}/{mob}").get() or {}
             self._send_json(200, {"state": str(job.get("state") or "idle")})
             return
@@ -2735,8 +3185,8 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
             return
 
         if p == "/api/location/reverse":
-            lat = (qs.get("lat") or [""])[0]
-            lng = (qs.get("lng") or [""])[0]
+            lat = urllib.parse.quote((qs.get("lat") or [""])[0].strip(), safe=".-+")
+            lng = urllib.parse.quote((qs.get("lng") or [""])[0].strip(), safe=".-+")
             mob = re.sub(r"\D", "", (qs.get("mobile") or [""])[0])[-10:]
             sess = fb_ref(f"sessions/{uid}/{mob}").get() if mob else None
             ok, _, data = _swiggy_http_json(
@@ -2744,6 +3194,7 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
                 method="GET",
                 headers=build_swiggy_headers(mob, sess),
                 phone_seed=mob or uid,
+                cookie_jar=_get_account_cookie_jar(uid, mob) if mob else None,
             )
             first = (data.get("data") or [None])[0] if isinstance(data.get("data"), list) and data.get("data") else {}
             area_name = str(first.get("area") or first.get("locality") or "").strip()
@@ -2751,7 +3202,7 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
             if (not area_name or not addr_text) and lat and lng:
                 try:
                     nom_req = urlrequest.Request(
-                        f"https://nominatim.openstreetmap.org/reverse?format=json&lat={urllib.parse.quote(str(lat))}&lon={urllib.parse.quote(str(lng))}",
+                        f"https://nominatim.openstreetmap.org/reverse?format=json&lat={lat}&lon={lng}",
                         headers={"User-Agent": "GBX-Swiggy-Pro/1.0"},
                     )
                     with urlrequest.urlopen(nom_req, timeout=8) as n_resp:
@@ -2794,8 +3245,8 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
                         "secondary_text": str(x.get("display_name") or ""),
                         "description": str(x.get("display_name") or q),
                         "place_id": str(x.get("place_id") or ""),
-                        "lat": float(x.get("lat") or 0),
-                        "lng": float(x.get("lon") or 0),
+                        "lat": _safe_float(x.get("lat"), 0.0),
+                        "lng": _safe_float(x.get("lon"), 0.0),
                     }
                     for x in (arr if isinstance(arr, list) else [])
                 ]
@@ -2811,8 +3262,8 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
         if p == "/api/search/restaurants":
             mob = re.sub(r"\D", "", (qs.get("mobile") or [""])[0])[-10:]
             q = (qs.get("q") or qs.get("query") or [""])[0].strip()
-            lat = (qs.get("lat") or [""])[0]
-            lng = (qs.get("lng") or [""])[0]
+            lat = urllib.parse.quote((qs.get("lat") or [""])[0].strip(), safe=".-+")
+            lng = urllib.parse.quote((qs.get("lng") or [""])[0].strip(), safe=".-+")
             sess = fb_ref(f"sessions/{uid}/{mob}").get() if mob else None
             ok, _, data = _swiggy_http_json(
                 f"{SWIGGY_BASES['disc']}/api/v3/search/?lat={lat}&lng={lng}",
@@ -2820,12 +3271,14 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
                 headers=build_swiggy_headers(mob, sess),
                 body={"query": q, "categoryPage": "FOOD"},
                 phone_seed=mob or uid,
+                cookie_jar=_get_account_cookie_jar(uid, mob) if mob else None,
             )
             self._send_json(200, {"success": ok, "restaurants": data.get("restaurants") or [], "error": data.get("error") or ""})
             return
 
         if p == "/api/cart/state":
-            cart_doc = fb_ref(f"carts/{uid}").get() or {}
+            mob = re.sub(r"\D", "", (qs.get("mobile") or [""])[0])[-10:]
+            cart_doc = (fb_ref(f"carts/{uid}/{mob}").get() if mob else None) or fb_ref(f"carts/{uid}").get() or {}
             self._send_json(200, {"success": True, "cart": cart_doc.get("cart"), "loc": cart_doc.get("loc")})
             return
 
@@ -2838,16 +3291,19 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
                 for v in node.values():
                     if not isinstance(v, dict):
                         continue
-                    c_ts = float(v.get("created_ts") or 0)
-                    if c_ts >= cutoff_ts or c_ts == 0:
+                    c_ts = _safe_float(v.get("created_ts"), 0.0)
+                    if c_ts >= cutoff_ts:
                         recent.append(v)
-            recent.sort(key=lambda x: float(x.get("created_ts") or 0), reverse=True)
+            recent.sort(key=lambda x: _safe_float(x.get("created_ts"), 0.0), reverse=True)
             self._send_json(200, {"success": True, "orders": recent})
             return
 
         if p.startswith("/api/order_detail/"):
             parts = p.strip("/").split("/")
-            oid = parts[3] if len(parts) >= 4 else ""
+            oid = parts[2] if len(parts) >= 3 else ""
+            if not oid:
+                self._send_json(400, {"success": False, "error": "Order ID is required."})
+                return
             order = fb_ref(f"orders/{uid}/{oid}").get()
             if not isinstance(order, dict):
                 self._send_json(200, {"success": False, "error": "Order not found."})
@@ -2871,6 +3327,7 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
                         headers=build_swiggy_headers(mob, sess),
                         phone_seed=mob,
                         timeout=12,
+                        cookie_jar=_get_account_cookie_jar(uid, mob),
                     )
                     if ok:
                         live_orders = (
@@ -2891,10 +3348,10 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
                                         "order_id": oid,
                                         "mobile": mob,
                                         "restaurant": lo.get("restaurant_name") or lo.get("restaurant") or "Swiggy Order",
-                                        "amount": float(lo.get("order_total") or lo.get("amount") or 0),
+                                        "amount": _safe_float(lo.get("order_total") or lo.get("amount"), 0.0),
                                         "status_label": lo.get("order_status") or lo.get("status_label") or "Delivered",
                                     })
-            orders.sort(key=lambda x: float(x.get("created_ts") or 0), reverse=True)
+            orders.sort(key=lambda x: _safe_float(x.get("created_ts"), 0.0), reverse=True)
             self._send_json(200, {"success": True, "orders": orders})
             return
 
@@ -2909,23 +3366,30 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
             self._send_json(200, {"success": True, "mobiles": mobiles})
             return
 
-        return super().do_GET()
+        self._send_json(404, {"success": False, "error": "Endpoint not found."})
 
     def do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         p = parsed.path
         body = self._read_json_body()
-        uid = _resolve_uid_from_key(self.headers.get("X-User-Key", ""))
 
         if p == "/api/auth/validate_webapp":
             init_data = str(body.get("init_data") or "")
-            m = re.search(r'"id"\s*:\s*(\d+)', init_data)
-            if m:
-                t_uid = int(m.group(1))
-                key = get_or_create_user_access_key(t_uid)
-                self._send_json(200, {"valid": True, "access_key": key, "telegramUserId": str(t_uid)})
+            bot_token = os.environ.get("BOT_TOKEN", "").strip()
+            user_obj = _verify_telegram_init_data(init_data, bot_token)
+            if not user_obj:
+                self._send_json(401, {"valid": False, "error": "Invalid or unverified Telegram WebApp init_data."})
                 return
-            self._send_json(200, {"valid": True, "access_key": "GBX-SWG-WEB0-001"})
+            t_uid = _safe_int(user_obj.get("id"), 0)
+            if t_uid <= 0:
+                self._send_json(401, {"valid": False, "error": "Invalid Telegram user ID."})
+                return
+            key = get_or_create_user_access_key(t_uid)
+            self._send_json(200, {"valid": True, "access_key": key, "telegramUserId": str(t_uid)})
+            return
+
+        uid = self._require_uid()
+        if not uid:
             return
 
         if p == "/api/auth/check_mobile":
@@ -2943,11 +3407,15 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
             if not mob:
                 self._send_json(200, {"success": False, "error": "Mobile number not found in JSON."})
                 return
-            rec = canonical_session_record(uid, mob, raw_payload, login_mode="json")
-            st, checked = check_swiggy_session_and_orders(mob, rec)
-            save_child(f"sessions/{uid}", mob, checked)
-            save_set(f"active_sessions/{uid}", mob)
-            sync_sessions_json_blob(uid)
+            with _get_account_lock(uid, mob):
+                rec = canonical_session_record(uid, mob, raw_payload, login_mode="json")
+                st, checked = check_swiggy_session_and_orders(mob, rec, cookie_jar=_get_account_cookie_jar(uid, mob))
+                if st == "expired":
+                    self._send_json(200, {"success": False, "expired": True, "status": st, "error": "Session expired."})
+                    return
+                save_child(f"sessions/{uid}", mob, checked)
+                save_set(f"active_sessions/{uid}", mob)
+                sync_sessions_json_blob(uid)
             self._send_json(200, {"success": True, "mobile": mob, "name": checked["name"], "status": st, "session": checked})
             return
 
@@ -2956,17 +3424,21 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
             if len(mob) != 10:
                 self._send_json(400, {"success": False, "error": "Valid 10-digit mobile number required."})
                 return
-            dev = build_device_profile(mob)
-            ok, _, data = _swiggy_http_json(
-                f"{SWIGGY_BASES['profile']}/api/v3/app/sms_otp?mobile={mob}",
-                method="GET",
-                headers=build_swiggy_headers(mob, {"deviceId": dev["device_id"]}),
-                phone_seed=mob,
-            )
-            tid = str(data.get("tid") or "")
-            sid = str(data.get("sid") or "")
-            save_child(f"otp_pending/{uid}", mob, {"mobile": mob, "tid": tid, "sid": sid, "device_id": dev["device_id"]})
-            success = ok and int(data.get("statusCode", 0)) == 0
+            with _get_account_lock(uid, mob):
+                dev = build_device_profile(mob)
+                cookie_jar = _get_account_cookie_jar(uid, mob)
+                ok, _, data = _swiggy_http_json(
+                    f"{SWIGGY_BASES['profile']}/api/v3/app/sms_otp?mobile={mob}",
+                    method="GET",
+                    headers=build_swiggy_headers(mob, {"deviceId": dev["device_id"]}),
+                    phone_seed=mob,
+                    cookie_jar=cookie_jar,
+                )
+                tid = str(data.get("tid") or "")
+                sid = str(data.get("sid") or "")
+                success = ok and _safe_int(data.get("statusCode", -1), -1) == 0
+                if success or tid or sid:
+                    save_child(f"otp_pending/{uid}", mob, {"mobile": mob, "tid": tid, "sid": sid, "device_id": dev["device_id"]})
             self._send_json(200, {"success": success, "sid": sid, "tid": tid, "device_id": dev["device_id"], "error": data.get("statusMessage") or data.get("error") or ""})
             return
 
@@ -2976,33 +3448,37 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
             if len(mob) != 10 or not otp:
                 self._send_json(400, {"success": False, "error": "Mobile and OTP are required."})
                 return
-            pend = fb_ref(f"otp_pending/{uid}/{mob}").get() or {}
-            ok, _, data = _swiggy_http_json(
-                f"{SWIGGY_BASES['profile']}/api/v3/app/login/verify?otp_source=Sms-manual",
-                method="POST",
-                headers=build_swiggy_headers(mob, {
-                    "deviceId": body.get("device_id") or pend.get("device_id"),
-                    "tid": body.get("tid") or pend.get("tid"),
-                    "sid": body.get("sid") or pend.get("sid"),
-                }),
-                body={"otp": otp, "cloningSignalsData": {"packageName": "in.swiggy.android"}},
-                phone_seed=mob,
-            )
-            inner = data.get("data") if isinstance(data.get("data"), dict) else {}
-            if not ok or int(data.get("statusCode", -1)) != 0:
-                self._send_json(200, {"success": False, "error": data.get("statusMessage") or data.get("error") or "Invalid OTP."})
-                return
-            rec = canonical_session_record(uid, mob, {
-                **data,
-                **inner,
-                "tid": data.get("tid") or body.get("tid") or pend.get("tid") or "",
-                "sid": data.get("sid") or body.get("sid") or pend.get("sid") or "",
-                "deviceId": data.get("deviceId") or body.get("device_id") or pend.get("device_id") or "",
-            }, login_mode="otp")
-            st, checked = check_swiggy_session_and_orders(mob, rec)
-            save_child(f"sessions/{uid}", mob, checked)
-            save_set(f"active_sessions/{uid}", mob)
-            sync_sessions_json_blob(uid)
+            with _get_account_lock(uid, mob):
+                pend = fb_ref(f"otp_pending/{uid}/{mob}").get() or {}
+                cookie_jar = _get_account_cookie_jar(uid, mob)
+                ok, _, data = _swiggy_http_json(
+                    f"{SWIGGY_BASES['profile']}/api/v3/app/login/verify?otp_source=Sms-manual",
+                    method="POST",
+                    headers=build_swiggy_headers(mob, {
+                        "deviceId": body.get("device_id") or pend.get("device_id"),
+                        "tid": body.get("tid") or pend.get("tid"),
+                        "sid": body.get("sid") or pend.get("sid"),
+                    }),
+                    body={"otp": otp, "cloningSignalsData": {"packageName": "in.swiggy.android"}},
+                    phone_seed=mob,
+                    cookie_jar=cookie_jar,
+                )
+                inner = data.get("data") if isinstance(data.get("data"), dict) else {}
+                if not ok or _safe_int(data.get("statusCode", -1), -1) != 0:
+                    self._send_json(200, {"success": False, "error": data.get("statusMessage") or data.get("error") or "Invalid OTP."})
+                    return
+                rec = canonical_session_record(uid, mob, {
+                    **data,
+                    **inner,
+                    "tid": data.get("tid") or body.get("tid") or pend.get("tid") or "",
+                    "sid": data.get("sid") or body.get("sid") or pend.get("sid") or "",
+                    "deviceId": data.get("deviceId") or body.get("device_id") or pend.get("device_id") or "",
+                }, login_mode="otp")
+                st, checked = check_swiggy_session_and_orders(mob, rec, cookie_jar=cookie_jar)
+                save_child(f"sessions/{uid}", mob, checked)
+                save_child(f"otp_pending/{uid}", mob, None)
+                save_set(f"active_sessions/{uid}", mob)
+                sync_sessions_json_blob(uid)
             self._send_json(200, {"success": True, "mobile": mob, "name": checked["name"], "status": st, "session": checked})
             return
 
@@ -3016,6 +3492,9 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
         if p == "/api/accounts/remove_all":
             save_set(f"sessions/{uid}", None)
             save_set(f"active_sessions/{uid}", "")
+            with _COOKIE_JARS_GUARD:
+                for k in [k for k in _ACCOUNT_COOKIE_JARS.keys() if k.startswith(f"{uid}:")]:
+                    _ACCOUNT_COOKIE_JARS.pop(k, None)
             sync_sessions_json_blob(uid)
             self._send_json(200, {"success": True})
             return
@@ -3024,9 +3503,9 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
             parts = p.strip("/").split("/")
             mob = re.sub(r"\D", "", parts[2] if len(parts) >= 3 else "")[-10:]
             action = "/".join(parts[3:])
-            doc = fb_ref(f"sessions/{uid}/{mob}").get() if mob else None
 
             if action == "export":
+                doc = fb_ref(f"sessions/{uid}/{mob}").get() if mob else None
                 if not isinstance(doc, dict):
                     self._send_json(404, {"success": False, "error": "Session not found."})
                     return
@@ -3050,16 +3529,20 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
                 return
 
             if action == "mark_used":
-                if isinstance(doc, dict):
-                    doc.update({"is_done": True, "is_ordered": True, "order_count": max(1, int(doc.get("order_count", 0) or 0))})
-                    save_child(f"sessions/{uid}", mob, doc)
+                with _get_account_lock(uid, mob):
+                    doc = fb_ref(f"sessions/{uid}/{mob}").get() if mob else None
+                    if isinstance(doc, dict):
+                        doc.update({"is_done": True, "is_ordered": True, "order_count": max(1, _safe_int(doc.get("order_count", 0), 0))})
+                        save_child(f"sessions/{uid}", mob, doc)
                 self._send_json(200, {"success": True})
                 return
 
             if action == "mark_fresh":
-                if isinstance(doc, dict):
-                    doc.update({"is_done": False, "is_ordered": False, "order_count": 0})
-                    save_child(f"sessions/{uid}", mob, doc)
+                with _get_account_lock(uid, mob):
+                    doc = fb_ref(f"sessions/{uid}/{mob}").get() if mob else None
+                    if isinstance(doc, dict):
+                        doc.update({"is_done": False, "is_ordered": False, "order_count": 0})
+                        save_child(f"sessions/{uid}", mob, doc)
                 self._send_json(200, {"success": True})
                 return
 
@@ -3068,20 +3551,30 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
                 return
 
             if action == "delete/start":
-                if not isinstance(doc, dict):
-                    self._send_json(200, {"success": False, "is_expired": True, "error": "Session not found."})
-                    return
-                ok, _, data = _swiggy_http_json(
-                    f"{SWIGGY_BASES['profile']}/api/v1/delete/user_check",
-                    method="GET",
-                    headers=build_swiggy_headers(mob, doc),
-                    phone_seed=mob,
-                )
-                save_child(f"delete_jobs/{uid}", mob, {"mobile": mob, "state": "ready", "updatedAt": now_ist_str()})
+                with _get_account_lock(uid, mob):
+                    doc = fb_ref(f"sessions/{uid}/{mob}").get() if mob else None
+                    if not isinstance(doc, dict):
+                        self._send_json(200, {"success": False, "is_expired": True, "error": "Session not found."})
+                        return
+                    ok, code, data = _swiggy_http_json(
+                        f"{SWIGGY_BASES['profile']}/api/v1/delete/user_check",
+                        method="GET",
+                        headers=build_swiggy_headers(mob, doc),
+                        phone_seed=mob,
+                        cookie_jar=_get_account_cookie_jar(uid, mob),
+                    )
+                    ready = ok and _safe_int(data.get("statusCode", -1), -1) == 28
+                    is_expired = code in (401, 403)
+                    save_child(
+                        f"delete_jobs/{uid}",
+                        mob,
+                        {"mobile": mob, "state": "ready" if ready else "failed", "updatedAt": now_ist_str()},
+                    )
                 self._send_json(
                     200,
                     {
-                        "success": ok and int(data.get("statusCode", -1)) == 28,
+                        "success": ready,
+                        "is_expired": is_expired,
                         "data": data,
                         "error": data.get("statusMessage") or data.get("error") or "",
                     },
@@ -3090,25 +3583,33 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
 
             if action == "delete/confirm":
                 otp = str(body.get("otp") or "").strip()
-                if not isinstance(doc, dict):
-                    self._send_json(200, {"success": False, "is_expired": True, "error": "Session not found."})
-                    return
-                ok, _, data = _swiggy_http_json(
-                    f"{SWIGGY_BASES['profile']}/api/v1/delete/user",
-                    method="POST",
-                    headers=build_swiggy_headers(mob, doc),
-                    body={"otp": otp},
-                    phone_seed=mob,
-                )
-                deleted = ok and int(data.get("statusCode", -1)) == 33
-                if deleted:
-                    save_child(f"sessions/{uid}", mob, None)
-                    save_child(f"delete_jobs/{uid}", mob, {"mobile": mob, "state": "archived", "updatedAt": now_ist_str()})
-                    sync_sessions_json_blob(uid)
+                with _get_account_lock(uid, mob):
+                    doc = fb_ref(f"sessions/{uid}/{mob}").get() if mob else None
+                    if not isinstance(doc, dict):
+                        self._send_json(200, {"success": False, "is_expired": True, "error": "Session not found."})
+                        return
+                    ok, code, data = _swiggy_http_json(
+                        f"{SWIGGY_BASES['profile']}/api/v1/delete/user",
+                        method="POST",
+                        headers=build_swiggy_headers(mob, doc),
+                        body={"otp": otp},
+                        phone_seed=mob,
+                        cookie_jar=_get_account_cookie_jar(uid, mob),
+                    )
+                    deleted = ok and _safe_int(data.get("statusCode", -1), -1) == 33
+                    is_expired = code in (401, 403)
+                    if deleted:
+                        save_child(f"sessions/{uid}", mob, None)
+                        save_child(f"delete_jobs/{uid}", mob, {"mobile": mob, "state": "archived", "updatedAt": now_ist_str()})
+                        if str(fb_ref(f"active_sessions/{uid}").get() or "") == mob:
+                            save_set(f"active_sessions/{uid}", "")
+                        _clear_account_cookie_jar(uid, mob)
+                        sync_sessions_json_blob(uid)
                 self._send_json(
                     200,
                     {
                         "success": deleted,
+                        "is_expired": is_expired,
                         "data": data,
                         "error": data.get("statusMessage") or data.get("error") or "",
                     },
@@ -3125,8 +3626,8 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
         if p == "/api/addresses/add_link":
             link = str(body.get("link") or body.get("url") or "").strip()
             m = re.search(r"[-+]?\d+\.\d+[,/]\s*[-+]?\d+\.\d+", link)
-            lat = body.get("lat") if body.get("lat") is not None else (float(re.split(r"[,/]", m.group(0))[0]) if m else None)
-            lng = body.get("lng") if body.get("lng") is not None else (float(re.split(r"[,/]", m.group(0))[1]) if m else None)
+            lat = _safe_float(body.get("lat"), None) if body.get("lat") is not None else (_safe_float(re.split(r"[,/]", m.group(0))[0], None) if m else None)  # type: ignore[arg-type]
+            lng = _safe_float(body.get("lng"), None) if body.get("lng") is not None else (_safe_float(re.split(r"[,/]", m.group(0))[1], None) if m else None)  # type: ignore[arg-type]
             if lat is None or lng is None:
                 self._send_json(200, {"success": False, "error": "Could not extract lat/lng from link."})
                 return
@@ -3139,7 +3640,8 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
         if p == "/api/search/restaurants":
             mob = re.sub(r"\D", "", str(body.get("mobile") or ""))[-10:]
             q = str(body.get("q") or body.get("query") or "").strip()
-            lat, lng = body.get("lat"), body.get("lng")
+            lat = urllib.parse.quote(str(body.get("lat") if body.get("lat") is not None else "").strip(), safe=".-+")
+            lng = urllib.parse.quote(str(body.get("lng") if body.get("lng") is not None else "").strip(), safe=".-+")
             sess = fb_ref(f"sessions/{uid}/{mob}").get() if mob else None
             ok, _, data = _swiggy_http_json(
                 f"{SWIGGY_BASES['disc']}/api/v3/search/?lat={lat}&lng={lng}",
@@ -3147,14 +3649,16 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
                 headers=build_swiggy_headers(mob, sess),
                 body={"query": q, "categoryPage": "FOOD"},
                 phone_seed=mob or uid,
+                cookie_jar=_get_account_cookie_jar(uid, mob) if mob else None,
             )
             self._send_json(200, {"success": ok, "restaurants": data.get("restaurants") or [], "error": data.get("error") or ""})
             return
 
         if p == "/api/search/menu":
             mob = re.sub(r"\D", "", str(body.get("mobile") or ""))[-10:]
-            rest_id = str(body.get("restaurant_id") or "")
-            lat, lng = body.get("lat"), body.get("lng")
+            rest_id = urllib.parse.quote(str(body.get("restaurant_id") or "").strip(), safe="")
+            lat = urllib.parse.quote(str(body.get("lat") if body.get("lat") is not None else "").strip(), safe=".-+")
+            lng = urllib.parse.quote(str(body.get("lng") if body.get("lng") is not None else "").strip(), safe=".-+")
             sess = fb_ref(f"sessions/{uid}/{mob}").get() if mob else None
             ok, _, data = _swiggy_http_json(
                 f"{SWIGGY_BASES['disc']}/api/v2/menu/{rest_id}?complete-menu=true&lat={lat}&lng={lng}",
@@ -3162,6 +3666,7 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
                 headers=build_swiggy_headers(mob, sess),
                 body={"query": str(body.get("query") or ""), "source": "SEARCH", "takeaway": 0},
                 phone_seed=mob or uid,
+                cookie_jar=_get_account_cookie_jar(uid, mob) if mob else None,
             )
             self._send_json(
                 200,
@@ -3185,21 +3690,23 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
         if p == "/api/search/cart":
             mob = re.sub(r"\D", "", str(body.get("mobile") or ""))[-10:]
             rest = body.get("restaurant") if isinstance(body.get("restaurant"), dict) else {}
-            sess = fb_ref(f"sessions/{uid}/{mob}").get() if mob else None
-            ok, _, data = _swiggy_http_json(
-                f"{SWIGGY_BASES['payments']}/api/v3/update-cart",
-                method="POST",
-                headers=build_swiggy_headers(mob, sess),
-                body={
-                    "restaurantId": str(rest.get("id") or ""),
-                    "restaurantName": str(rest.get("name") or ""),
-                    "cartItems": body.get("items") or [],
-                    "address_id": str(body.get("address_id") or ""),
-                    "cartLatLong": {"lat": float(body.get("lat") or 0), "lng": float(body.get("lng") or 0)},
-                    "orderComment": str(body.get("cooking") or ""),
-                },
-                phone_seed=mob or uid,
-            )
+            with _get_account_lock(uid, mob or "default"):
+                sess = fb_ref(f"sessions/{uid}/{mob}").get() if mob else None
+                ok, _, data = _swiggy_http_json(
+                    f"{SWIGGY_BASES['payments']}/api/v3/update-cart",
+                    method="POST",
+                    headers=build_swiggy_headers(mob, sess),
+                    body={
+                        "restaurantId": str(rest.get("id") or ""),
+                        "restaurantName": str(rest.get("name") or ""),
+                        "cartItems": body.get("items") or [],
+                        "address_id": str(body.get("address_id") or ""),
+                        "cartLatLong": {"lat": _safe_float(body.get("lat"), 0.0), "lng": _safe_float(body.get("lng"), 0.0)},
+                        "orderComment": str(body.get("cooking") or ""),
+                    },
+                    phone_seed=mob or uid,
+                    cookie_jar=_get_account_cookie_jar(uid, mob) if mob else None,
+                )
             inner = data.get("data") if isinstance(data.get("data"), dict) else {}
             self._send_json(200, {"success": ok, "cart_id": str(inner.get("cartId") or ""), "bill": inner or None, "error": data.get("error") or ""})
             return
@@ -3218,7 +3725,7 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
                 return
             lat_s, lng_s = re.split(r"[,/]", m.group(0))[:2]
             addr_id = f"addr_{secrets.token_hex(4)}"
-            addr = {"id": addr_id, "link": link, "lat": float(lat_s), "lng": float(lng_s), "annotation": "Home", "is_global": True}
+            addr = {"id": addr_id, "link": link, "lat": _safe_float(lat_s, 0.0), "lng": _safe_float(lng_s, 0.0), "annotation": "Home", "is_global": True}
             save_child(f"addresses/{uid}", addr_id, addr)
             self._send_json(200, {"success": True, "address": addr})
             return
@@ -3252,31 +3759,36 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
             return
 
         if p == "/api/checkout/place":
-            fee = get_order_fee()
-            bal = float(get_user_stats(int(uid))["total_balance"]) if uid.isdigit() else 0.0
-            if fee > 0 and bal < fee:
-                self._send_json(200, {"success": False, "low_balance": True, "fee": fee, "balance": bal, "error": f"Please add ₹{fee} order fee from the bot."})
-                return
-            amount = float(body.get("amount") or 0.0)
-            method = str(body.get("method") or "upi")
-            order_id = f"SWG{int(time.time() * 1000)}"
-            txn_id = f"TXN{int(time.time() * 1000)}"
-            snap = body.get("snap") if isinstance(body.get("snap"), dict) else {}
-            record = {
-                "order_id": order_id,
-                "txn_id": txn_id,
-                "mobile": re.sub(r"\D", "", str(body.get("mobile") or ""))[-10:],
-                "amount": amount,
-                "payment_method": method,
-                "status_label": "Placed" if method == "cod" else "Payment Pending",
-                "restaurant": snap.get("restaurant") or "Swiggy Order",
-                "items": snap.get("items") or [],
-                "bill_lines": snap.get("bill_lines") or [],
-                "address": snap.get("address") or {},
-                "created_ts": time.time(),
-                "created_at": now_ist_str(),
-            }
-            save_child(f"orders/{uid}", order_id, record)
+            mob = re.sub(r"\D", "", str(body.get("mobile") or ""))[-10:]
+            with _get_account_lock(uid, mob or "default"):
+                fee = get_order_fee()
+                bal = float(get_user_stats(int(uid))["total_balance"]) if uid.isdigit() else 0.0
+                if fee > 0 and bal < fee:
+                    self._send_json(200, {"success": False, "low_balance": True, "fee": fee, "balance": bal, "error": f"Please add ₹{fee} order fee from the bot."})
+                    return
+                amount = _safe_float(body.get("amount"), 0.0)
+                if amount < 0:
+                    self._send_json(400, {"success": False, "error": "Invalid amount."})
+                    return
+                method = str(body.get("method") or "upi")
+                order_id = f"SWG{int(time.time() * 1000)}"
+                txn_id = f"TXN{int(time.time() * 1000)}"
+                snap = body.get("snap") if isinstance(body.get("snap"), dict) else {}
+                record = {
+                    "order_id": order_id,
+                    "txn_id": txn_id,
+                    "mobile": mob,
+                    "amount": amount,
+                    "payment_method": method,
+                    "status_label": "Placed" if method == "cod" else "Payment Pending",
+                    "restaurant": snap.get("restaurant") or "Swiggy Order",
+                    "items": snap.get("items") or [],
+                    "bill_lines": snap.get("bill_lines") or [],
+                    "address": snap.get("address") or {},
+                    "created_ts": time.time(),
+                    "created_at": now_ist_str(),
+                }
+                save_child(f"orders/{uid}", order_id, record)
             upi_url = f"upi://pay?{urllib.parse.urlencode({'pa': get_active_upi_id(), 'pn': MERCHANT_NAME, 'am': f'{amount:.2f}', 'cu': 'INR', 'tn': txn_id})}"
             self._send_json(200, {"success": True, "order_id": order_id, "txn_id": txn_id, "method": method, "upi_url": upi_url})
             return
@@ -3318,14 +3830,21 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
             else:
                 self._send_json(503, {"success": False, "disabled": True, "error": "Tool is currently OFF."})
                 return
-            mobiles = body.get("mobiles") if isinstance(body.get("mobiles"), list) else []
-            slot = int(body.get("slot") or default_slot)
+            raw_mobiles = body.get("mobiles") if isinstance(body.get("mobiles"), list) else []
+            mobiles = [m for m in raw_mobiles if str(m or "").strip()]
+            slot = _safe_int(body.get("slot"), default_slot) or default_slot
+            # Pre-warm proxy pool once before launching bulk worker threads.
+            get_proxy_pool(force_refresh=True)
             results: List[Dict[str, Any]] = []
             if mobiles:
                 with ThreadPoolExecutor(max_workers=min(8, len(mobiles))) as ex:
-                    futs = [ex.submit(worker_fn, uid, m, slot) for m in mobiles]
+                    futs = {ex.submit(worker_fn, uid, m, slot): m for m in mobiles}
                     for fut in as_completed(futs):
-                        results.append(fut.result())
+                        try:
+                            results.append(fut.result())
+                        except Exception as exc:
+                            m_clean = re.sub(r"\D", "", str(futs[fut] or ""))[-10:]
+                            results.append({"mobile": m_clean, "success": False, "error": str(exc)})
             self._send_json(200, {"success": True, "results": results})
             return
 
@@ -3333,15 +3852,20 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
             self._send_json(503, {"success": False, "disabled": True, "error": "Tools are currently OFF."})
             return
 
-        save_child(f"api_audit/{uid}", str(int(time.time() * 1000)), {"path": p, "at": now_ist_str()})
-        self._send_json(200, {"success": True})
+        self._send_json(404, {"success": False, "error": "Endpoint not found."})
 
     def do_PUT(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
-        uid = _resolve_uid_from_key(self.headers.get("X-User-Key", ""))
+        uid = self._require_uid()
+        if not uid:
+            return
         body = self._read_json_body()
         if parsed.path == "/api/cart/state":
-            save_set(f"carts/{uid}", {"cart": body.get("cart"), "loc": body.get("loc"), "updated_at": now_ist_str()})
+            mob = re.sub(r"\D", "", str(body.get("mobile") or ""))[-10:]
+            payload = {"cart": body.get("cart"), "loc": body.get("loc"), "updated_at": now_ist_str()}
+            if mob:
+                save_set(f"carts/{uid}/{mob}", payload)
+            save_set(f"carts/{uid}", payload)
             self._send_json(200, {"success": True})
             return
         if parsed.path == "/api/addresses/edit":
@@ -3359,17 +3883,23 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
             save_child(f"addresses/{uid}", aid, cur)
             self._send_json(200, {"success": True})
             return
-        self._send_json(200, {"success": True})
+        self._send_json(404, {"success": False, "error": "Endpoint not found."})
 
     def do_DELETE(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
-        uid = _resolve_uid_from_key(self.headers.get("X-User-Key", ""))
+        uid = self._require_uid()
+        if not uid:
+            return
         body = self._read_json_body()
         if parsed.path.startswith("/api/accounts/"):
             mob = re.sub(r"\D", "", parsed.path.rsplit("/", 1)[-1])[-10:]
             if mob:
-                save_child(f"sessions/{uid}", mob, None)
-                sync_sessions_json_blob(uid)
+                with _get_account_lock(uid, mob):
+                    save_child(f"sessions/{uid}", mob, None)
+                    if str(fb_ref(f"active_sessions/{uid}").get() or "") == mob:
+                        save_set(f"active_sessions/{uid}", "")
+                    _clear_account_cookie_jar(uid, mob)
+                    sync_sessions_json_blob(uid)
             self._send_json(200, {"success": True})
             return
         if parsed.path == "/api/addresses/delete":
@@ -3378,7 +3908,7 @@ class MiniWebHandler(SimpleHTTPRequestHandler):
                 save_child(f"addresses/{uid}", aid, None)
             self._send_json(200, {"success": True, "statusCode": 0})
             return
-        self._send_json(200, {"success": True})
+        self._send_json(404, {"success": False, "error": "Endpoint not found."})
 
     def log_message(self, format: str, *args: Any) -> None:
         pass
