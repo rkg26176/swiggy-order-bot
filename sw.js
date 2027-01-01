@@ -1,4 +1,4 @@
-const CACHE_NAME = 'gbx-swiggy-pro-v4';
+const CACHE_NAME = 'gbx-swiggy-pro-v5';
 const ASSETS = [
   './',
   './index.html',
@@ -33,7 +33,8 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
   const url = new URL(event.request.url);
-  if (url.pathname.startsWith('/api/')) return;
+  if (url.origin !== self.location.origin) return;
+  if (url.pathname.startsWith('/api/') || url.pathname === '/health') return;
 
   const isSw = url.pathname.endsWith('/sw.js') || url.pathname === '/sw.js';
   const isDocOrAsset =
