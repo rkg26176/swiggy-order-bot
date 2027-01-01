@@ -2739,7 +2739,7 @@ input, textarea, select { transition: border-color .2s ease, box-shadow .25s eas
 .sp-confetti i { position: absolute; top: -20px; animation: spFall linear forwards; }
 @keyframes spPop { 0% { transform: scale(0); opacity: 0; } 50% { transform: scale(1.1); opacity: 1; } 100% { transform: scale(1); opacity: 1; } }
 @keyframes spRing { 0% { transform: scale(1); opacity: .8; } 100% { transform: scale(1.5); opacity: 0; } }
-@keyframes spUp { from { opacity: 0; transform: translateY(20px); } to { opacity: 1; transform: none; } }
+@keyframes spUp { from { opacity: 0; transform: translateY(20px); } to { transform: translateY(0); } }
 @keyframes spFall { to { transform: translateY(110vh) rotate(720deg); opacity: .2; } }
 .sc-ord-steps { display: flex; justify-content: space-between; margin: 14px 4px 4px; }
 .sc-ord-step { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 6px; position: relative; }
@@ -4008,9 +4008,9 @@ body {
 
 .app-header,
 .nav-bar-6,
-.card,
-.account-card,
-.addr-card,
+.card:not(.applied):not(.on),
+.account-card:not(.active):not(.expired):not(.ordered),
+.addr-card:not(.active),
 .oc,
 .tl-offer,
 .store-link-card,
